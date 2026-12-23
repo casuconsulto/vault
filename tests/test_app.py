@@ -205,6 +205,10 @@ class T(unittest.TestCase):
             ("POST", f"/api/requests/{rid}/fill", {}, {}),        # 401
             ("OPTIONS", f"/api/requests/{rid}/manifest", None, {}),
             ("OPTIONS", f"/api/requests/{rid}/fill", None, {}),
+            ("OPTIONS", f"/api/requests/{rid}/cancel", None, {}),
+            ("OPTIONS", f"/api/requests/{rid}/status", None, {}),
+            ("GET", f"/api/requests/{rid}/status", None, {}),  # 401
+            ("POST", f"/api/requests/{rid}/cancel", {}, {}),   # 401
         ]:
             if method == "OPTIONS":
                 r = urllib.request.Request(f"http://127.0.0.1:{PORT}" + path, method=method,

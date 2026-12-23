@@ -142,9 +142,9 @@ class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def send_json(self, code, obj, extra=None):
         # widget iframe (ios chat, Origin null): manifest/fill/
-        # identity carry CORS on every response incl errors, or
+        # cancel/status/identity carry CORS on every response incl errors, or
         # fetch dies as opaque "Load failed" (oz 2026-12-23).
-        if re.match(r"^/api/(identity|requests/[^/]+/(manifest|fill))$",
+        if re.match(r"^/api/(identity|requests/[^/]+/(manifest|fill|cancel|status))$",
                     urllib.parse.urlparse(self.path).path.rstrip("/")):
             extra = {**self.fill_cors(), **(extra or {})}
         body = json.dumps(obj).encode()
@@ -194,7 +194,7 @@ class H(BaseHTTPRequestHandler):
         return json.loads(raw or b"{}")
     def do_OPTIONS(self):
         u = urllib.parse.urlparse(self.path)
-        if re.match(r"^/api/(identity|requests/[^/]+/(manifest|fill))$",
+        if re.match(r"^/api/(identity|requests/[^/]+/(manifest|fill|cancel|status))$",
                     u.path.rstrip("/")):
             self.send_response(204)
             for k, v in self.fill_cors().items(): self.send_header(k, v)
