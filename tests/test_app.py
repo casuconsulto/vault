@@ -1,4 +1,4 @@
-import base64, hashlib, json, os, subprocess, sys, tempfile, threading, time, unittest
+import base64, hashlib, json, os, shutil, subprocess, sys, tempfile, threading, time, unittest
 import urllib.request, urllib.error, urllib.parse
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PORT = 18142
@@ -142,6 +142,40 @@ class T(unittest.TestCase):
         self.assertIn(s, (401, 410))
         s, b, _ = req("GET", f"/api/requests/{rid}", headers=AGENT)
         self.assertEqual(b["request"]["status"], "expired")  # visible, not deleted
+
+    @unittest.skipUnless(shutil.which("openssl"), "openssl needed")
+    def test_vault_side_fill_seals_immediately(self):
+        # provisional plaintext-over-tls path: server seals into the
+        # same envelope; plaintext marker must not land in db bytes.
+        key = self.tmp + "/recipient.pem"
+        subprocess.run(["openssl", "genpkey", "-algorithm", "RSA",
+                        "-pkeyopt", "rsa_keygen_bits:2048", "-out", key],
+                       check=True, capture_output=True)
+        der = subprocess.run(["openssl", "pkey", "-in", key, "-pubout",
+                              "-outform", "DER"], check=True,
+                             capture_output=True).stdout
+        body = {"name": "test.vault-side", "purpose": "x",
+                "fields": [{"name": "K", "label": "k", "kind": "single-line",
+                            "required": True}],
+                "scope": SCOPE, "recipient": "casu-dns",
+                "recipient_pubkey_spki_b64": base64.b64encode(der).decode()}
+        s, b, _ = req("POST", "/api/requests", body, AGENT)
+        self.assertEqual(s, 201); rid = b["request"]["id"]
+        tok = urllib.parse.parse_qs(
+            urllib.parse.urlparse(b["request"]["fill_url"]).query)["t"][0]
+        s, b, _ = req("POST", f"/api/requests/{rid}/fill",
+                      {"encryption": "vault-side",
+                       "plaintext_fields": {"K": PLAINTEXT_MARKER}},
+                      {"x-fill-token": tok})
+        self.assertEqual(s, 200); self.assertEqual(b["request"]["status"], "filled")
+        s, b, _ = req("POST", f"/api/requests/{rid}/pull",
+                      {"scope": {"service": "casu-dns"}}, AGENT)
+        self.assertEqual(s, 200)
+        self.assertNotIn(PLAINTEXT_MARKER, json.dumps(b))
+        raw = open(self.db, "rb").read()
+        if os.path.exists(self.db + "-wal"):
+            raw += open(self.db + "-wal", "rb").read()
+        self.assertNotIn(PLAINTEXT_MARKER.encode(), raw)
 
     def test_plaintext_absent_from_db(self):
         # even if a client mistakenly had plaintext, only what was sent

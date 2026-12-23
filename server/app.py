@@ -9,7 +9,7 @@ no escrow: recipient key loss = secret loss.
 spec: specs/vault-secret-store.md (ratified 2026-12-23)
 stdlib + sqlite (wal).
 """
-import argparse, hashlib, hmac, html, json, os, re, secrets, sqlite3, time
+import argparse, base64, hashlib, hmac, html, json, os, re, secrets, sqlite3, subprocess, tempfile, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import urllib.parse
 
@@ -72,6 +72,60 @@ def scope_contained(presented, declared):
             if not scope_contained(v, d): return False
         elif v != d: return False
     return True
+# --- vault-side encryption (provisional, encryption-location open call
+# 2026-12-23): default is client-encrypt; this path exists so a fill
+# surface that cannot run webcrypto can post plaintext over tls with
+# encryption:"vault-side" and the server seals it immediately into the
+# identical envelope. plaintext is never stored or logged; if sealing
+# fails the fill is refused 501 and nothing is kept. aes via openssl
+# subprocess (enc has no aead, so gcm = ctr + ghash tag, computed here);
+# data-key wrap via openssl pkeyutl rsa-oaep sha-256.
+def _openssl(args, inp):
+    r = subprocess.run(["openssl"] + args, input=inp,
+                       capture_output=True, timeout=15)
+    if r.returncode != 0: raise RuntimeError("openssl failed")
+    return r.stdout
+def _ghash(h, aad, ct):
+    def gf_mul(x, y):
+        z = 0; v = y
+        for i in range(128):
+            if (x >> (127 - i)) & 1: z ^= v
+            v = (v >> 1) ^ (0xE1000000000000000000000000000000 if v & 1 else 0)
+        return z
+    def blocks(data):
+        for i in range(0, len(data), 16):
+            yield int.from_bytes(data[i:i+16].ljust(16, b"\0"), "big")
+    hint = int.from_bytes(h, "big"); y = 0
+    for b in blocks(aad): y = gf_mul(y ^ b, hint)
+    for b in blocks(ct): y = gf_mul(y ^ b, hint)
+    lens = (len(aad) * 8).to_bytes(8, "big") + (len(ct) * 8).to_bytes(8, "big")
+    return gf_mul(y ^ int.from_bytes(lens, "big"), hint).to_bytes(16, "big")
+def vault_side_encrypt(pubkey_spki_b64, scope, plaintext_fields):
+    """-> (ciphertext_b64, iv_b64, wrapped_key_b64), same envelope the
+    browser produces: aes-gcm-256, canonical scope aad, tag appended."""
+    key, iv = secrets.token_bytes(32), secrets.token_bytes(12)
+    pt = json.dumps({"fields": plaintext_fields},
+                    separators=(",", ":"), ensure_ascii=False).encode()
+    aad = canonical(scope).encode()
+    kh = key.hex()
+    h = _openssl(["enc", "-aes-256-ecb", "-K", kh, "-nopad"], bytes(16))
+    j0 = iv + (1).to_bytes(4, "big")
+    ek_j0 = _openssl(["enc", "-aes-256-ecb", "-K", kh, "-nopad"], j0)
+    ctr0 = iv + (2).to_bytes(4, "big")
+    ct = _openssl(["enc", "-aes-256-ctr", "-K", kh, "-iv", ctr0.hex()], pt)
+    tag = bytes(a ^ b for a, b in zip(_ghash(h, aad, ct), ek_j0))
+    with tempfile.NamedTemporaryFile(suffix=".der", delete=False) as f:
+        f.write(base64.b64decode(pubkey_spki_b64)); pub_path = f.name
+    try:
+        wrapped = _openssl(["pkeyutl", "-encrypt", "-pubin", "-inkey", pub_path,
+                            "-keyform", "DER",
+                            "-pkeyopt", "rsa_padding_mode:oaep",
+                            "-pkeyopt", "rsa_oaep_md:sha256",
+                            "-pkeyopt", "rsa_mgf1_md:sha256"], key)
+    finally:
+        os.unlink(pub_path)
+    b64 = lambda b: base64.b64encode(b).decode()
+    return b64(ct + tag), b64(iv), b64(wrapped)
 def session_cookie():
     exp = str(now() + 30 * 86400)
     sig = hmac.new(env("SECRET").encode(), exp.encode(), hashlib.sha256).hexdigest()
@@ -354,20 +408,39 @@ class H(BaseHTTPRequestHandler):
             if row["status"] != "pending":
                 return self.send_json(409, {"ok": False, "error": "request is " + row["status"]}, cors)
             declared = json.loads(row["scope"])
-            if data.get("scope") != declared:
-                return self.send_json(400, {"ok": False, "error": "scope must equal declared scope"}, cors)
-            ct, iv, wk = (str(data.get("ciphertext_b64") or ""),
-                          str(data.get("iv_b64") or ""),
-                          str(data.get("wrapped_key_b64") or ""))
-            if not ct or not iv or not wk:
-                return self.send_json(400, {"ok": False,
-                    "error": "ciphertext_b64, iv_b64, wrapped_key_b64 required"}, cors)
+            vault_side = data.get("encryption") == "vault-side"
+            if vault_side:
+                # provisional plaintext-over-tls path (open call): seal
+                # immediately or refuse; never store plaintext.
+                if "scope" in data and data.get("scope") != declared:
+                    return self.send_json(400, {"ok": False, "error": "scope must equal declared scope"}, cors)
+                pf = data.get("plaintext_fields")
+                if not isinstance(pf, dict) or not pf or not all(
+                        isinstance(v, str) for v in pf.values()):
+                    return self.send_json(400, {"ok": False,
+                        "error": "plaintext_fields object of strings required"}, cors)
+                try:
+                    ct, iv, wk = vault_side_encrypt(
+                        row["recipient_pubkey_spki_b64"], declared, pf)
+                except Exception:
+                    return self.send_json(501, {"ok": False,
+                        "error": "vault-side encryption unavailable"}, cors)
+            else:
+                if data.get("scope") != declared:
+                    return self.send_json(400, {"ok": False, "error": "scope must equal declared scope"}, cors)
+                ct, iv, wk = (str(data.get("ciphertext_b64") or ""),
+                              str(data.get("iv_b64") or ""),
+                              str(data.get("wrapped_key_b64") or ""))
+                if not ct or not iv or not wk:
+                    return self.send_json(400, {"ok": False,
+                        "error": "ciphertext_b64, iv_b64, wrapped_key_b64 required"}, cors)
             # ciphertext only is stored; the one-time token is consumed.
             c.execute("UPDATE requests SET status='filled', ciphertext_b64=?, iv_b64=?, "
                       "wrapped_key_b64=?, filled_at=?, fill_token_hash=NULL WHERE id=?",
                       (ct, iv, wk, now(), rid))
             audit(c, rid, row["name"], "filled",
-                  "via=" + ("session" if self.who() == "oz" else "fill-token"))
+                  "via=" + ("session" if self.who() == "oz" else "fill-token")
+                  + (" encryption=vault-side" if vault_side else ""))
             c.commit()
             row = c.execute("SELECT * FROM requests WHERE id=?", (rid,)).fetchone()
         return self.send_json(200, {"ok": True, "request": req_dict(row)}, cors)
