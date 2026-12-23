@@ -54,7 +54,9 @@ agent bearer token unless noted:
   wrapped_key_b64, scope} — oz session or fill token
   (`x-fill-token` header or `fill_token` in body); scope must equal
   the declared scope; cors any origin, no credentials
-- `POST /api/requests/<id>/cancel` — oz session or fill token;
+- `POST /api/requests/<id>/cancel` — oz session, fill token, or
+  agent bearer (agent withdraws its own dummy/test requests so
+  doctor stops nagging before expiry; audited `via=agent`);
   terminal `cancelled`, distinct from expired; waiter wakes
 - `GET /api/requests/<id>/status` — status only, fill token or
   oz session; widget replay check, server authoritative

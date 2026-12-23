@@ -299,5 +299,24 @@ class T(unittest.TestCase):
         self.assertTrue(b["manifest"]["cancel_endpoint"]
                         .endswith("/cancel"))
 
+    def test_agent_cancel_dummy(self):
+        # agent bearer withdraws its own dummy/test request so
+        # doctor stops nagging before expiry (oz 2026-12-23);
+        # audit names via=agent, filled stays terminal-409.
+        s, b, _ = create("dummy-agent-cancel")
+        self.assertEqual(s, 201)
+        rid = b["request"]["id"]
+        s, b, _ = req("POST", f"/api/requests/{rid}/cancel", {}, AGENT)
+        self.assertEqual(s, 200, b)
+        self.assertEqual(b["request"]["status"], "cancelled")
+        s, b, _ = req("GET", "/api/audit", headers=AGENT)
+        rows = [a for a in b["audit"] if a["event"] == "cancelled"
+                and a["request_id"] == rid]
+        self.assertTrue(rows and "via=agent" in rows[0]["detail"], rows)
+        # idempotent on already-cancelled
+        s, b, _ = req("POST", f"/api/requests/{rid}/cancel", {}, AGENT)
+        self.assertEqual(s, 200)
+        self.assertEqual(b["request"]["status"], "cancelled")
+
 if __name__ == "__main__":
     unittest.main()

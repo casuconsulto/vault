@@ -437,7 +437,11 @@ class H(BaseHTTPRequestHandler):
         return self.send_json(200, {"ok": True, "request": req_dict(row)}, cors)
     def cancel(self, rid):
         # oz's answer, distinct from expired/denied: terminal,
-        # token consumed, waiter wakes with status cancelled.
+        # waiter wakes with status cancelled. agent bearer may
+        # also cancel (oz 2026-12-23: dummy/test requests are
+        # agent-created noise; withdrawing one is strictly less
+        # authority than create/fill-token-mint/pull, and doctor
+        # should not nag until expiry for known dummies).
         cors = self.fill_cors()
         if not auth_configured():
             return self.send_json(503, {"ok": False, "error": "auth unconfigured"}, cors)
@@ -452,7 +456,8 @@ class H(BaseHTTPRequestHandler):
             tok = self.headers.get("x-fill-token") or str(data.get("fill_token") or "")
             tok_ok = bool(tok and row["fill_token_hash"] and
                           hmac.compare_digest(token_hash(tok), row["fill_token_hash"]))
-            if self.who() != "oz" and not tok_ok:
+            who = self.who()
+            if who not in ("oz", "agent") and not tok_ok:
                 return self.send_json(401, {"ok": False, "error": "auth required"}, cors)
             if row["status"] == "cancelled":
                 return self.send_json(200, {"ok": True, "request": req_dict(row)}, cors)
@@ -463,7 +468,8 @@ class H(BaseHTTPRequestHandler):
             c.execute("UPDATE requests SET status='cancelled' WHERE id=?",
                       (rid,))
             audit(c, rid, row["name"], "cancelled",
-                  "via=" + ("session" if self.who() == "oz" else "fill-token"))
+                  "via=" + ("session" if who == "oz" else
+                            "agent" if who == "agent" else "fill-token"))
             c.commit()
             row = c.execute("SELECT * FROM requests WHERE id=?", (rid,)).fetchone()
         return self.send_json(200, {"ok": True, "request": req_dict(row)}, cors)
