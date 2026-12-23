@@ -9,7 +9,7 @@ no escrow: recipient key loss = secret loss.
 spec: specs/vault-secret-store.md (ratified 2026-12-23)
 stdlib + sqlite (wal).
 """
-import argparse, base64, hashlib, hmac, html, json, os, re, secrets, sqlite3, subprocess, tempfile, time
+import argparse, base64, hashlib, hmac, html, json, os, re, secrets, sqlite3, subprocess, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import urllib.parse
 
@@ -72,60 +72,36 @@ def scope_contained(presented, declared):
             if not scope_contained(v, d): return False
         elif v != d: return False
     return True
-# --- vault-side encryption (provisional, encryption-location open call
-# 2026-12-23): default is client-encrypt; this path exists so a fill
-# surface that cannot run webcrypto can post plaintext over tls with
-# encryption:"vault-side" and the server seals it immediately into the
-# identical envelope. plaintext is never stored or logged; if sealing
-# fails the fill is refused 501 and nothing is kept. aes via openssl
-# subprocess (enc has no aead, so gcm = ctr + ghash tag, computed here);
-# data-key wrap via openssl pkeyutl rsa-oaep sha-256.
-def _openssl(args, inp):
+# --- vault identity: ecdsa p-256 signing key for request manifests.
+# client-side encryption is decided (oz 2026-12-23 12:18 cst): fill
+# surfaces retrieve a signed manifest from the vault, verify it against
+# the vault identity public key, and encrypt in the browser/widget.
+# identity.pem lives beside the db (outside dist), mode 600, generated
+# on first boot via openssl; VAULT_IDENTITY_KEY overrides the path.
+SUITE = "RSA-OAEP-3072-SHA256+AES-256-GCM"
+def _openssl(args, inp=b""):
     r = subprocess.run(["openssl"] + args, input=inp,
                        capture_output=True, timeout=15)
     if r.returncode != 0: raise RuntimeError("openssl failed")
     return r.stdout
-def _ghash(h, aad, ct):
-    def gf_mul(x, y):
-        z = 0; v = y
-        for i in range(128):
-            if (x >> (127 - i)) & 1: z ^= v
-            v = (v >> 1) ^ (0xE1000000000000000000000000000000 if v & 1 else 0)
-        return z
-    def blocks(data):
-        for i in range(0, len(data), 16):
-            yield int.from_bytes(data[i:i+16].ljust(16, b"\0"), "big")
-    hint = int.from_bytes(h, "big"); y = 0
-    for b in blocks(aad): y = gf_mul(y ^ b, hint)
-    for b in blocks(ct): y = gf_mul(y ^ b, hint)
-    lens = (len(aad) * 8).to_bytes(8, "big") + (len(ct) * 8).to_bytes(8, "big")
-    return gf_mul(y ^ int.from_bytes(lens, "big"), hint).to_bytes(16, "big")
-def vault_side_encrypt(pubkey_spki_b64, scope, plaintext_fields):
-    """-> (ciphertext_b64, iv_b64, wrapped_key_b64), same envelope the
-    browser produces: aes-gcm-256, canonical scope aad, tag appended."""
-    key, iv = secrets.token_bytes(32), secrets.token_bytes(12)
-    pt = json.dumps({"fields": plaintext_fields},
-                    separators=(",", ":"), ensure_ascii=False).encode()
-    aad = canonical(scope).encode()
-    kh = key.hex()
-    h = _openssl(["enc", "-aes-256-ecb", "-K", kh, "-nopad"], bytes(16))
-    j0 = iv + (1).to_bytes(4, "big")
-    ek_j0 = _openssl(["enc", "-aes-256-ecb", "-K", kh, "-nopad"], j0)
-    ctr0 = iv + (2).to_bytes(4, "big")
-    ct = _openssl(["enc", "-aes-256-ctr", "-K", kh, "-iv", ctr0.hex()], pt)
-    tag = bytes(a ^ b for a, b in zip(_ghash(h, aad, ct), ek_j0))
-    with tempfile.NamedTemporaryFile(suffix=".der", delete=False) as f:
-        f.write(base64.b64decode(pubkey_spki_b64)); pub_path = f.name
+def init_identity():
+    path = env("IDENTITY_KEY") or os.path.join(
+        os.path.dirname(os.path.abspath(CFG["db"])), "identity.pem")
+    CFG["identity_key"] = path
     try:
-        wrapped = _openssl(["pkeyutl", "-encrypt", "-pubin", "-inkey", pub_path,
-                            "-keyform", "DER",
-                            "-pkeyopt", "rsa_padding_mode:oaep",
-                            "-pkeyopt", "rsa_oaep_md:sha256",
-                            "-pkeyopt", "rsa_mgf1_md:sha256"], key)
-    finally:
-        os.unlink(pub_path)
-    b64 = lambda b: base64.b64encode(b).decode()
-    return b64(ct + tag), b64(iv), b64(wrapped)
+        if not os.path.isfile(path):
+            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+            _openssl(["genpkey", "-algorithm", "EC",
+                      "-pkeyopt", "ec_paramgen_curve:P-256", "-out", path])
+        os.chmod(path, 0o600)
+        der = _openssl(["pkey", "-in", path, "-pubout", "-outform", "DER"])
+        CFG["identity_pubkey_spki_b64"] = base64.b64encode(der).decode()
+    except Exception:
+        CFG["identity_pubkey_spki_b64"] = ""
+def sign_manifest(manifest):
+    sig = _openssl(["dgst", "-sha256", "-sign", CFG["identity_key"]],
+                   canonical(manifest).encode())
+    return base64.b64encode(sig).decode()
 def session_cookie():
     exp = str(now() + 30 * 86400)
     sig = hmac.new(env("SECRET").encode(), exp.encode(), hashlib.sha256).hexdigest()
@@ -272,6 +248,12 @@ class H(BaseHTTPRequestHandler):
         if m and method == "GET":
             return self.fill_page(m.group(1), qs.get("t", [""])[0])
         # ---- api ----
+        if path == "/api/identity" and method == "GET":
+            if not CFG.get("identity_pubkey_spki_b64"):
+                return self.send_json(501, {"ok": False, "error": "identity unavailable"})
+            return self.send_json(200, {"ok": True,
+                "identity_pubkey_spki_b64": CFG["identity_pubkey_spki_b64"],
+                "alg": "ECDSA-P256-SHA256"})
         if path == "/api/doctor" and method == "GET":
             g = self.agent_gate()
             if g: return self.send_json(*g)
@@ -296,11 +278,13 @@ class H(BaseHTTPRequestHandler):
                 rows = c.execute("SELECT * FROM requests ORDER BY created_at DESC").fetchall()
                 out = [req_dict(expire_lazy(c, r)) for r in rows]
             return self.send_json(200, {"ok": True, "requests": out})
-        m = re.match(r"^/api/requests/([A-Za-z0-9_-]+)(?:/(wait|fill-token|fill|pull))?$", path)
+        m = re.match(r"^/api/requests/([A-Za-z0-9_-]+)(?:/(wait|fill-token|fill|pull|manifest))?$", path)
         if m:
             rid, action = m.group(1), m.group(2)
             if action == "fill" and method == "POST":
                 return self.fill(rid)
+            if action == "manifest" and method == "GET":
+                return self.manifest(rid, qs)
             g = self.agent_gate()
             if g: return self.send_json(*g)
             if action is None and method == "GET":
@@ -408,39 +392,23 @@ class H(BaseHTTPRequestHandler):
             if row["status"] != "pending":
                 return self.send_json(409, {"ok": False, "error": "request is " + row["status"]}, cors)
             declared = json.loads(row["scope"])
-            vault_side = data.get("encryption") == "vault-side"
-            if vault_side:
-                # provisional plaintext-over-tls path (open call): seal
-                # immediately or refuse; never store plaintext.
-                if "scope" in data and data.get("scope") != declared:
-                    return self.send_json(400, {"ok": False, "error": "scope must equal declared scope"}, cors)
-                pf = data.get("plaintext_fields")
-                if not isinstance(pf, dict) or not pf or not all(
-                        isinstance(v, str) for v in pf.values()):
-                    return self.send_json(400, {"ok": False,
-                        "error": "plaintext_fields object of strings required"}, cors)
-                try:
-                    ct, iv, wk = vault_side_encrypt(
-                        row["recipient_pubkey_spki_b64"], declared, pf)
-                except Exception:
-                    return self.send_json(501, {"ok": False,
-                        "error": "vault-side encryption unavailable"}, cors)
-            else:
-                if data.get("scope") != declared:
-                    return self.send_json(400, {"ok": False, "error": "scope must equal declared scope"}, cors)
-                ct, iv, wk = (str(data.get("ciphertext_b64") or ""),
-                              str(data.get("iv_b64") or ""),
-                              str(data.get("wrapped_key_b64") or ""))
-                if not ct or not iv or not wk:
-                    return self.send_json(400, {"ok": False,
-                        "error": "ciphertext_b64, iv_b64, wrapped_key_b64 required"}, cors)
+            if "plaintext_fields" in data or data.get("encryption") == "vault-side":
+                return self.send_json(400, {"ok": False, "error":
+                    "plaintext fill refused: client-side encryption required"}, cors)
+            if data.get("scope") != declared:
+                return self.send_json(400, {"ok": False, "error": "scope must equal declared scope"}, cors)
+            ct, iv, wk = (str(data.get("ciphertext_b64") or ""),
+                          str(data.get("iv_b64") or ""),
+                          str(data.get("wrapped_key_b64") or ""))
+            if not ct or not iv or not wk:
+                return self.send_json(400, {"ok": False,
+                    "error": "ciphertext_b64, iv_b64, wrapped_key_b64 required"}, cors)
             # ciphertext only is stored; the one-time token is consumed.
             c.execute("UPDATE requests SET status='filled', ciphertext_b64=?, iv_b64=?, "
                       "wrapped_key_b64=?, filled_at=?, fill_token_hash=NULL WHERE id=?",
                       (ct, iv, wk, now(), rid))
             audit(c, rid, row["name"], "filled",
-                  "via=" + ("session" if self.who() == "oz" else "fill-token")
-                  + (" encryption=vault-side" if vault_side else ""))
+                  "via=" + ("session" if self.who() == "oz" else "fill-token"))
             c.commit()
             row = c.execute("SELECT * FROM requests WHERE id=?", (rid,)).fetchone()
         return self.send_json(200, {"ok": True, "request": req_dict(row)}, cors)
@@ -470,6 +438,38 @@ class H(BaseHTTPRequestHandler):
                 "ciphertext_b64": row["ciphertext_b64"], "iv_b64": row["iv_b64"],
                 "wrapped_key_b64": row["wrapped_key_b64"],
                 "filled_at": row["filled_at"]})
+    def manifest(self, rid, qs):
+        if not auth_configured():
+            return self.send_json(503, {"ok": False, "error": "auth unconfigured"})
+        if not CFG.get("identity_pubkey_spki_b64"):
+            return self.send_json(501, {"ok": False, "error": "identity unavailable"})
+        with db() as c:
+            row = c.execute("SELECT * FROM requests WHERE id=?", (rid,)).fetchone()
+            if not row: return self.send_json(404, {"ok": False, "error": "unknown request"})
+            row = expire_lazy(c, row)
+        tok = self.headers.get("x-fill-token") or qs.get("t", [""])[0]
+        tok_ok = bool(tok and row["fill_token_hash"] and
+                      hmac.compare_digest(token_hash(tok), row["fill_token_hash"]))
+        if self.who() != "oz" and not tok_ok:
+            return self.send_json(401, {"ok": False, "error": "auth required"})
+        if row["status"] == "expired":
+            return self.send_json(410, {"ok": False, "error": "request expired"})
+        if row["status"] != "pending":
+            return self.send_json(409, {"ok": False, "error": "request is " + row["status"]})
+        manifest = {"request_id": row["id"], "name": row["name"],
+                    "purpose": row["purpose"], "fields": json.loads(row["fields"]),
+                    "scope": json.loads(row["scope"]), "recipient": row["recipient"],
+                    "recipient_pubkey_spki_b64": row["recipient_pubkey_spki_b64"],
+                    "suite": SUITE,
+                    "fill_endpoint": f"/api/requests/{row['id']}/fill",
+                    "expires_at": row["expires_at"], "template_version": 1,
+                    "sig_format": "ecdsa-der"}
+        try: sig = sign_manifest(manifest)
+        except Exception:
+            return self.send_json(501, {"ok": False, "error": "identity unavailable"})
+        return self.send_json(200, {"ok": True, "manifest": manifest,
+            "signature_b64": sig,
+            "identity_pubkey_spki_b64": CFG["identity_pubkey_spki_b64"]})
     def doctor(self):
         t = now()
         with db() as c:
@@ -554,30 +554,22 @@ in the browser, the store holds ciphertext only.</p>
 """
     return page("vault", inner).replace("<link rel=icon", head + "<link rel=icon")
 def fill_html(row, tok):
-    fields = json.loads(row["fields"]); scope = json.loads(row["scope"])
-    inputs = ""
-    for f in fields:
-        label = html.escape(f.get("label") or f["name"])
-        name = html.escape(f["name"], quote=True)
-        req = " required" if f.get("required") else ""
-        # secret fields: autocomplete=off, not current-password — these
-        # are new secrets being handed over, not a login to recall.
-        if f.get("kind") == "multiline":
-            inputs += (f'<label>{label}<textarea data-field="{name}" '
-                       f'autocomplete=off rows=6{req}></textarea></label>')
-        else:
-            inputs += (f'<label>{label}<input data-field="{name}" type=password '
-                       f'autocomplete=off{req}></label>')
+    # fill page uses the same signed-manifest flow as the widget: fetch
+    # manifest, verify ecdsa signature against the identity pubkey
+    # pinned here at render (page is served by vault itself), refuse
+    # mismatch / unknown suite, then encrypt client-side.
+    scope = json.loads(row["scope"])
     inner = f"""<h1>{html.escape(row['name'])}</h1>
 <p>{html.escape(row['purpose'])}</p>
 <p>recipient: <code>{html.escape(row['recipient'])}</code></p>
 <p>scope</p><pre>{html.escape(json.dumps(scope, indent=2, sort_keys=True))}</pre>
-<form id=fill>{inputs}<button id=go>seal + send</button></form>
-<p id=status></p>
+<form id=fill><div id=fields></div>
+<button id=go disabled>seal + send</button></form>
+<p id=status>checking request…</p>
 <script>
 const RID={json.dumps(row['id'])}, TOK={json.dumps(tok)},
-PUB={json.dumps(row['recipient_pubkey_spki_b64'])},
-SCOPE={canonical(scope)};
+PIN={json.dumps(CFG.get("identity_pubkey_spki_b64", ""))},
+SUITE={json.dumps(SUITE)};
 const b64d=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
 const b64e=b=>{{let s='';const u=new Uint8Array(b);
 for(let i=0;i<u.length;i+=8192)s+=String.fromCharCode(...u.subarray(i,i+8192));
@@ -585,28 +577,68 @@ return btoa(s);}};
 const canon=o=>Array.isArray(o)?'['+o.map(canon).join(',')+']'
 :(o&&typeof o==='object')?'{{'+Object.keys(o).sort().map(
 k=>JSON.stringify(k)+':'+canon(o[k])).join(',')+'}}':JSON.stringify(o);
+// openssl emits der ecdsa sigs; webcrypto wants raw r||s.
+const der2raw=d=>{{let i=2;const rd=()=>{{const l=d[i+1];
+let v=d.subarray(i+2,i+2+l);i+=2+l;
+while(v.length>32&&v[0]===0)v=v.subarray(1);
+const o=new Uint8Array(32);o.set(v,32-v.length);return o;}};
+const r=rd(),s=rd(),o=new Uint8Array(64);o.set(r);o.set(s,32);return o;}};
+let M=null;
+(async()=>{{
+ const st=document.getElementById('status');
+ try{{
+  const headers=TOK?{{'x-fill-token':TOK}}:{{}};
+  const r=await fetch('/api/requests/'+RID+'/manifest',{{headers}});
+  if(!r.ok)throw new Error((await r.json()).error||r.status);
+  const d=await r.json(); M=d.manifest;
+  if(M.request_id!==RID||M.suite!==SUITE)
+   throw new Error('manifest mismatch');
+  const pin=await crypto.subtle.importKey('spki',b64d(PIN),
+   {{name:'ECDSA',namedCurve:'P-256'}},false,['verify']);
+  const ok=await crypto.subtle.verify({{name:'ECDSA',hash:'SHA-256'}},pin,
+   der2raw(b64d(d.signature_b64)),
+   new TextEncoder().encode(canon(M)));
+  if(!ok)throw new Error('manifest signature mismatch');
+  const box=document.getElementById('fields');
+  for(const f of M.fields){{
+   const lab=document.createElement('label');
+   lab.textContent=f.label||f.name;
+   // secret fields: autocomplete=off, not current-password — these
+   // are new secrets being handed over, not a login to recall.
+   const el=document.createElement(f.kind==='multiline'?'textarea':'input');
+   if(f.kind!=='multiline')el.type='password';
+   el.dataset.field=f.name;el.autocomplete='off';
+   if(f.required)el.required=true;
+   lab.appendChild(el);box.appendChild(lab);
+  }}
+  document.getElementById('go').disabled=false;
+  st.textContent='';
+ }}catch(err){{st.textContent='refused: '+err.message;}}
+}})();
 document.getElementById('fill').onsubmit=async e=>{{
  e.preventDefault();
  const st=document.getElementById('status');
+ if(!M)return;
  const els=[...document.querySelectorAll('[data-field]')];
  const fields={{}};
  for(const el of els)fields[el.dataset.field]=el.value;
  try{{
-  const pub=await crypto.subtle.importKey('spki',b64d(PUB),
+  const pub=await crypto.subtle.importKey('spki',
+   b64d(M.recipient_pubkey_spki_b64),
    {{name:'RSA-OAEP',hash:'SHA-256'}},false,['encrypt']);
   const aes=await crypto.subtle.generateKey(
    {{name:'AES-GCM',length:256}},true,['encrypt']);
   const iv=crypto.getRandomValues(new Uint8Array(12));
-  const aad=new TextEncoder().encode(canon(SCOPE));
+  const aad=new TextEncoder().encode(canon(M.scope));
   const ct=await crypto.subtle.encrypt({{name:'AES-GCM',iv,additionalData:aad}},
    aes,new TextEncoder().encode(JSON.stringify({{fields}})));
   const raw=await crypto.subtle.exportKey('raw',aes);
   const wrapped=await crypto.subtle.encrypt({{name:'RSA-OAEP'}},pub,raw);
   const headers={{'content-type':'application/json'}};
   if(TOK)headers['x-fill-token']=TOK;
-  const r=await fetch('/api/requests/'+RID+'/fill',{{method:'POST',headers,
+  const r=await fetch(M.fill_endpoint,{{method:'POST',headers,
    body:JSON.stringify({{ciphertext_b64:b64e(ct),iv_b64:b64e(iv),
-    wrapped_key_b64:b64e(wrapped),scope:SCOPE}})}});
+    wrapped_key_b64:b64e(wrapped),scope:M.scope}})}});
   if(!r.ok)throw new Error((await r.json()).error||r.status);
   for(const el of els)el.value='';
   st.textContent='sealed.';
@@ -625,7 +657,7 @@ def main():
     load_env(a.env)
     CFG.update(root=a.root, db=a.db, channel=env("CHANNEL") or "dev",
                public_base=env("PUBLIC_BASE") or "")
-    init_db()
+    init_db(); init_identity()
     srv = ThreadingHTTPServer(("127.0.0.1", a.port), H)
     srv.daemon_threads = True; srv.request_queue_size = 128
     print("vault on", a.port, flush=True)

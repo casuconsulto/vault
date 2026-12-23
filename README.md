@@ -28,9 +28,12 @@ spec: `specs/vault-secret-store.md` (ratified 2026-12-23).
    with its private key, and injects the values where they are used.
    plaintext is never persisted by the vault.
 
-an in-chat widget can render the same fields and post ciphertext to
-the fill endpoint with the one-time token; plaintext never enters
-widget state or the transcript.
+fill surfaces retrieve a signed manifest from the vault and verify it
+against the vault identity key (ecdsa p-256) before rendering fields:
+the manifest carries the declared fields, scope, recipient public
+key, and suite, signed over its canonical json. an in-chat widget
+does the same in its iframe; plaintext never enters widget state or
+the transcript, and the fill endpoint refuses plaintext submissions.
 
 unfilled requests expire after 72 hours by default. expiry is a
 visible state, not a deletion; rotation is a new request.
@@ -57,6 +60,10 @@ agent bearer token unless noted:
 - `GET /api/doctor` — unfilled, filled-never-pulled,
   expired-unfilled, recent pull refusals
 - `GET /api/audit` — recent audit rows, names only
+- `GET /api/identity` — vault identity public key (public)
+- `GET /api/requests/<id>/manifest` — signed manifest (fill token or
+  oz session); signature ecdsa p-256 sha-256, der form, over the
+  canonical manifest json
 - `GET /fill/<id>?t=` — fill page (oz session or valid token)
 - `GET /login`, `GET /healthz`
 
@@ -74,4 +81,5 @@ python3 -m unittest discover tests
 
 deploy through the driver, dev first; see registry entry `vault` in
 deploy-budget. env: `CASU_UI_PASSCODE_HASH`, `VAULT_SECRET`,
-`VAULT_AGENT_TOKEN`, `VAULT_PUBLIC_BASE`, `VAULT_CHANNEL`.
+`VAULT_AGENT_TOKEN`, `VAULT_PUBLIC_BASE`, `VAULT_CHANNEL`,
+`VAULT_IDENTITY_KEY` (optional; default `identity.pem` beside the db).

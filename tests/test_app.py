@@ -144,38 +144,52 @@ class T(unittest.TestCase):
         self.assertEqual(b["request"]["status"], "expired")  # visible, not deleted
 
     @unittest.skipUnless(shutil.which("openssl"), "openssl needed")
-    def test_vault_side_fill_seals_immediately(self):
-        # provisional plaintext-over-tls path: server seals into the
-        # same envelope; plaintext marker must not land in db bytes.
-        key = self.tmp + "/recipient.pem"
-        subprocess.run(["openssl", "genpkey", "-algorithm", "RSA",
-                        "-pkeyopt", "rsa_keygen_bits:2048", "-out", key],
-                       check=True, capture_output=True)
-        der = subprocess.run(["openssl", "pkey", "-in", key, "-pubout",
-                              "-outform", "DER"], check=True,
-                             capture_output=True).stdout
-        body = {"name": "test.vault-side", "purpose": "x",
-                "fields": [{"name": "K", "label": "k", "kind": "single-line",
-                            "required": True}],
-                "scope": SCOPE, "recipient": "casu-dns",
-                "recipient_pubkey_spki_b64": base64.b64encode(der).decode()}
-        s, b, _ = req("POST", "/api/requests", body, AGENT)
+    def test_manifest_signature_and_plaintext_refused(self):
+        s, b, _ = create(name="test.manifest")
         self.assertEqual(s, 201); rid = b["request"]["id"]
         tok = urllib.parse.parse_qs(
             urllib.parse.urlparse(b["request"]["fill_url"]).query)["t"][0]
+        # identity is public
+        s, ident, _ = req("GET", "/api/identity")
+        self.assertEqual(s, 200); self.assertEqual(ident["alg"], "ECDSA-P256-SHA256")
+        # manifest needs fill token or oz session
+        s, b, _ = req("GET", f"/api/requests/{rid}/manifest")
+        self.assertEqual(s, 401)
+        s, b, _ = req("GET", f"/api/requests/{rid}/manifest",
+                      headers={"x-fill-token": tok})
+        self.assertEqual(s, 200)
+        m = b["manifest"]
+        self.assertEqual(m["suite"], "RSA-OAEP-3072-SHA256+AES-256-GCM")
+        self.assertEqual(m["sig_format"], "ecdsa-der")
+        self.assertEqual(m["template_version"], 1)
+        self.assertEqual(b["identity_pubkey_spki_b64"],
+                         ident["identity_pubkey_spki_b64"])
+        # verify signature with openssl over canonical manifest json
+        pub_der = self.tmp + "/identity.der"
+        open(pub_der, "wb").write(
+            base64.b64decode(ident["identity_pubkey_spki_b64"]))
+        canon = lambda o: json.dumps(o, sort_keys=True,
+                                     separators=(",", ":"),
+                                     ensure_ascii=False).encode()
+        sig = self.tmp + "/sig.der"
+        open(sig, "wb").write(base64.b64decode(b["signature_b64"]))
+        def verify(data):
+            msg = self.tmp + "/msg.bin"; open(msg, "wb").write(data)
+            return subprocess.run(
+                ["openssl", "dgst", "-sha256", "-verify", pub_der,
+                 "-keyform", "DER", "-signature", sig, msg],
+                capture_output=True).returncode
+        self.assertEqual(verify(canon(m)), 0)
+        tampered = dict(m, recipient="attacker")
+        self.assertNotEqual(verify(canon(tampered)), 0)
+        # plaintext fill refused, named; request stays pending
         s, b, _ = req("POST", f"/api/requests/{rid}/fill",
                       {"encryption": "vault-side",
-                       "plaintext_fields": {"K": PLAINTEXT_MARKER}},
+                       "plaintext_fields": {"PORKBUN_API_KEY": PLAINTEXT_MARKER}},
                       {"x-fill-token": tok})
-        self.assertEqual(s, 200); self.assertEqual(b["request"]["status"], "filled")
-        s, b, _ = req("POST", f"/api/requests/{rid}/pull",
-                      {"scope": {"service": "casu-dns"}}, AGENT)
-        self.assertEqual(s, 200)
-        self.assertNotIn(PLAINTEXT_MARKER, json.dumps(b))
-        raw = open(self.db, "rb").read()
-        if os.path.exists(self.db + "-wal"):
-            raw += open(self.db + "-wal", "rb").read()
-        self.assertNotIn(PLAINTEXT_MARKER.encode(), raw)
+        self.assertEqual(s, 400); self.assertIn("plaintext", b["error"])
+        s, b, _ = req("GET", f"/api/requests/{rid}", headers=AGENT)
+        self.assertEqual(b["request"]["status"], "pending")
 
     def test_plaintext_absent_from_db(self):
         # even if a client mistakenly had plaintext, only what was sent
