@@ -186,9 +186,11 @@ class H(BaseHTTPRequestHandler):
         if len(hits) >= limit: RATE[key] = hits; return False
         hits.append(t); RATE[key] = hits; return True
     def body_json(self):
-        n = int(self.headers.get("content-length") or 0)
-        if n > MAX_BODY: raise ValueError("body exceeds 512kb cap")
-        raw = self.rfile.read(n) if n else b"{}"
+        raw = getattr(self, "_raw_body", None)
+        if raw is None:
+            n = int(self.headers.get("content-length") or 0)
+            if n > MAX_BODY: raise ValueError("body exceeds 512kb cap")
+            raw = self.rfile.read(n) if n else b"{}"
         return json.loads(raw or b"{}")
     def do_OPTIONS(self):
         u = urllib.parse.urlparse(self.path)
@@ -202,6 +204,16 @@ class H(BaseHTTPRequestHandler):
     def do_HEAD(self): self.route()
     def do_POST(self): self.route()
     def route(self):
+        # consume POST body up front: handlers that ignore it
+        # (fill-token) otherwise corrupt the next keep-alive
+        # request ("{}GET" -> 501, oz widget 2026-12-23)
+        self._raw_body = None
+        if self.command == "POST":
+            n = int(self.headers.get("content-length") or 0)
+            if n > MAX_BODY:
+                return self.send_json(413, {"ok": False,
+                    "error": "body exceeds 512kb cap"})
+            self._raw_body = self.rfile.read(n) if n else b"{}"
         try: self._route()
         except (BrokenPipeError, ConnectionResetError): pass
         except Exception as e: self.send_json(500, {"ok": False, "error": str(e)})
@@ -238,7 +250,7 @@ class H(BaseHTTPRequestHandler):
         if path == "/login" and method == "POST":
             if not auth_configured(): return self.send_json(503, {"ok": False, "error": "auth unconfigured"})
             n = int(self.headers.get("content-length") or 0)
-            form = urllib.parse.parse_qs(self.rfile.read(n).decode())
+            form = urllib.parse.parse_qs((self._raw_body or b"").decode())
             given = hashlib.sha256((form.get("passcode", [""])[0]).encode()).hexdigest()
             if hmac.compare_digest(given, os.environ["CASU_UI_PASSCODE_HASH"]):
                 nxt = form.get("next", ["/"])[0]

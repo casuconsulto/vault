@@ -223,6 +223,24 @@ class T(unittest.TestCase):
                           h.get("access-control-allow-headers", ""))
             self.assertNotIn("access-control-allow-credentials", h)
 
+    def test_keepalive_unread_post_body_does_not_corrupt_next(self):
+        # fill-token ignores its {} body; next request on the
+        # same connection must not parse as "{}GET" (501)
+        import http.client
+        s, b, _ = create(name="test.keepalive"); rid = b["request"]["id"]
+        c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=10)
+        c.request("POST", f"/api/requests/{rid}/fill-token", "{}",
+                  {"content-type": "application/json", **AGENT})
+        r = c.getresponse(); tok = json.loads(r.read())["fill_token"]
+        self.assertEqual(r.status, 200)
+        c.request("GET", f"/api/requests/{rid}/manifest",
+                  headers={"x-fill-token": tok, "origin": "null"})
+        r = c.getresponse(); body = json.loads(r.read())
+        self.assertEqual(r.status, 200)
+        self.assertTrue(body["signature_b64"])
+        self.assertEqual(r.getheader("access-control-allow-origin"), "*")
+        c.close()
+
     def test_plaintext_absent_from_db(self):
         # even if a client mistakenly had plaintext, only what was sent
         # as ciphertext is stored; marker never sent -> absent from bytes.
