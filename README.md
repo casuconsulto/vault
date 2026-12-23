@@ -1,0 +1,77 @@
+# vault
+
+sealed secret requests. an agent declares what it needs — fields,
+scope, recipient — oz fills it in the browser, and the browser
+encrypts before anything leaves the page. the store holds ciphertext
+only; the named recipient pulls it presenting a scope contained by
+the declared scope and decrypts at the point of use.
+
+no escrow: there is no master key. recipient key loss = secret loss;
+re-fill from source is the only recovery path.
+
+live (dev): https://vault.dev.casuconsulto.click/
+canonical `vault.casuconsulto.click` flip is oz's call.
+spec: `specs/vault-secret-store.md` (ratified 2026-12-23).
+
+## how a secret moves
+
+1. agent creates a request with the recipient's public key
+   (rsa-oaep, spki base64) and gets a one-time fill link.
+2. oz opens the link (passcode session or the fill token), sees the
+   name, purpose, recipient, scope, and fields, and fills them in.
+   the page generates an aes-gcm-256 data key, encrypts
+   `{"fields": {NAME: value}}` with the canonical scope json as aad,
+   wraps the data key to the recipient public key, and posts
+   ciphertext only. fields clear after submit.
+3. the agent long-polls `wait` until the request is filled, then the
+   recipient pulls the ciphertext presenting its scope, decrypts
+   with its private key, and injects the values where they are used.
+   plaintext is never persisted by the vault.
+
+an in-chat widget can render the same fields and post ciphertext to
+the fill endpoint with the one-time token; plaintext never enters
+widget state or the transcript.
+
+unfilled requests expire after 72 hours by default. expiry is a
+visible state, not a deletion; rotation is a new request.
+
+## api
+
+agent bearer token unless noted:
+
+- `POST /api/requests` {name, purpose, fields, scope, recipient,
+  recipient_pubkey_spki_b64, expires_hours?} → 201 request + fill_url
+- `GET /api/requests` — metadata only, never ciphertext
+- `GET /api/requests/<id>` — status + metadata
+- `GET /api/requests/<id>/wait?timeout=25` — long-poll until
+  filled / expired / cancelled or timeout
+- `POST /api/requests/<id>/fill-token` — mint a fresh one-time fill
+  token, invalidating the old one
+- `POST /api/requests/<id>/fill` {ciphertext_b64, iv_b64,
+  wrapped_key_b64, scope} — oz session or fill token
+  (`x-fill-token` header or `fill_token` in body); scope must equal
+  the declared scope; cors any origin, no credentials
+- `POST /api/requests/<id>/pull` {scope} — presented scope must be
+  contained by the declared scope (ops subset); mismatch is 403 and
+  audited by name, never value
+- `GET /api/doctor` — unfilled, filled-never-pulled,
+  expired-unfilled, recent pull refusals
+- `GET /api/audit` — recent audit rows, names only
+- `GET /fill/<id>?t=` — fill page (oz session or valid token)
+- `GET /login`, `GET /healthz`
+
+fails closed (503) when auth is unconfigured; unauthenticated api
+calls are 401.
+
+## run / deploy
+
+stdlib python3, sqlite (wal) beside the service, outside deploy dist.
+
+```sh
+python3 server/app.py --port 8142 --db vault.db --env .env
+python3 -m unittest discover tests
+```
+
+deploy through the driver, dev first; see registry entry `vault` in
+deploy-budget. env: `CASU_UI_PASSCODE_HASH`, `VAULT_SECRET`,
+`VAULT_AGENT_TOKEN`, `VAULT_PUBLIC_BASE`, `VAULT_CHANNEL`.

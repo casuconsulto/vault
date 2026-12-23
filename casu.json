@@ -1,0 +1,1 @@
+{"index":"README.md","interfaces":["http-api"],"mcp":{"endpoint":"https://mcp.casuconsulto.click/vault","status":"covered"},"name":"vault","tests":"tests/","tier":"external","type":"service"}
