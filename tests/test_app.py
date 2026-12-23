@@ -250,5 +250,50 @@ class T(unittest.TestCase):
         self.assertNotIn(PLAINTEXT_MARKER.encode(), raw)
         self.assertIn(b"casu-dns.porkbun", raw)  # inventory by name is there
 
+    def test_cancel_wakes_waiter_and_is_terminal(self):
+        s, b, _ = create("cancel-me")
+        self.assertEqual(s, 201)
+        rid = b["request"]["id"]
+        tok = urllib.parse.parse_qs(
+            urllib.parse.urlparse(b["request"]["fill_url"]).query)["t"][0]
+        # unauth cancel refused, request untouched
+        s, b, h = req("POST", f"/api/requests/{rid}/cancel", {})
+        self.assertEqual(s, 401)
+        self.assertEqual(h.get("access-control-allow-origin"), "*")
+        # fill-token cancel: status cancelled, distinct terminal
+        s, b, h = req("POST", f"/api/requests/{rid}/cancel", {},
+                      {"x-fill-token": tok, "origin": "null"})
+        self.assertEqual(s, 200, b)
+        self.assertEqual(b["request"]["status"], "cancelled")
+        self.assertEqual(h.get("access-control-allow-origin"), "*")
+        # waiter wakes immediately with cancelled, not a hang
+        s, b, _ = req("GET", f"/api/requests/{rid}/wait?timeout=5",
+                      None, AGENT)
+        self.assertEqual(b["request"]["status"], "cancelled")
+        # server status authoritative for widget replay
+        s, b, h = req("GET", f"/api/requests/{rid}/status", None,
+                      {"x-fill-token": tok, "origin": "null"})
+        self.assertEqual(s, 200, b)
+        self.assertEqual(b["status"], "cancelled")
+        self.assertEqual(h.get("access-control-allow-origin"), "*")
+        s, b, _ = req("GET", f"/api/requests/{rid}/status")
+        self.assertEqual(s, 401)
+        # fill after cancel refused (status terminal)
+        s, b, _ = req("POST", f"/api/requests/{rid}/fill",
+                      {"scope": SCOPE, "ciphertext_b64": DUMMY_CT,
+                       "iv_b64": DUMMY_IV, "wrapped_key_b64": DUMMY_WK},
+                      {"x-fill-token": tok})
+        self.assertIn(s, (401, 409))
+        # manifest carries signed cancel endpoint
+        s, b, _ = create("cancel-manifest")
+        rid2 = b["request"]["id"]
+        tok2 = urllib.parse.parse_qs(
+            urllib.parse.urlparse(b["request"]["fill_url"]).query)["t"][0]
+        s, b, _ = req("GET", f"/api/requests/{rid2}/manifest", None,
+                      {"x-fill-token": tok2})
+        self.assertEqual(s, 200, b)
+        self.assertTrue(b["manifest"]["cancel_endpoint"]
+                        .endswith("/cancel"))
+
 if __name__ == "__main__":
     unittest.main()

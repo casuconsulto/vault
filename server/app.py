@@ -297,11 +297,15 @@ class H(BaseHTTPRequestHandler):
                 rows = c.execute("SELECT * FROM requests ORDER BY created_at DESC").fetchall()
                 out = [req_dict(expire_lazy(c, r)) for r in rows]
             return self.send_json(200, {"ok": True, "requests": out})
-        m = re.match(r"^/api/requests/([A-Za-z0-9_-]+)(?:/(wait|fill-token|fill|pull|manifest))?$", path)
+        m = re.match(r"^/api/requests/([A-Za-z0-9_-]+)(?:/(wait|fill-token|fill|cancel|pull|manifest|status))?$", path)
         if m:
             rid, action = m.group(1), m.group(2)
             if action == "fill" and method == "POST":
                 return self.fill(rid)
+            if action == "cancel" and method == "POST":
+                return self.cancel(rid)
+            if action == "status" and method == "GET":
+                return self.request_status(rid, qs)
             if action == "manifest" and method == "GET":
                 return self.manifest(rid, qs)
             g = self.agent_gate()
@@ -431,6 +435,56 @@ class H(BaseHTTPRequestHandler):
             c.commit()
             row = c.execute("SELECT * FROM requests WHERE id=?", (rid,)).fetchone()
         return self.send_json(200, {"ok": True, "request": req_dict(row)}, cors)
+    def cancel(self, rid):
+        # oz's answer, distinct from expired/denied: terminal,
+        # token consumed, waiter wakes with status cancelled.
+        cors = self.fill_cors()
+        if not auth_configured():
+            return self.send_json(503, {"ok": False, "error": "auth unconfigured"}, cors)
+        if not self.rate_ok("cancel:" + self.client_address[0]):
+            return self.send_json(429, {"ok": False, "error": "rate limit"}, cors)
+        try: data = self.body_json()
+        except Exception: data = {}
+        with db() as c:
+            row = c.execute("SELECT * FROM requests WHERE id=?", (rid,)).fetchone()
+            if not row: return self.send_json(404, {"ok": False, "error": "unknown request"}, cors)
+            row = expire_lazy(c, row)
+            tok = self.headers.get("x-fill-token") or str(data.get("fill_token") or "")
+            tok_ok = bool(tok and row["fill_token_hash"] and
+                          hmac.compare_digest(token_hash(tok), row["fill_token_hash"]))
+            if self.who() != "oz" and not tok_ok:
+                return self.send_json(401, {"ok": False, "error": "auth required"}, cors)
+            if row["status"] == "cancelled":
+                return self.send_json(200, {"ok": True, "request": req_dict(row)}, cors)
+            if row["status"] == "expired":
+                return self.send_json(410, {"ok": False, "error": "request expired"}, cors)
+            if row["status"] != "pending":
+                return self.send_json(409, {"ok": False, "error": "request is " + row["status"]}, cors)
+            c.execute("UPDATE requests SET status='cancelled' WHERE id=?",
+                      (rid,))
+            audit(c, rid, row["name"], "cancelled",
+                  "via=" + ("session" if self.who() == "oz" else "fill-token"))
+            c.commit()
+            row = c.execute("SELECT * FROM requests WHERE id=?", (rid,)).fetchone()
+        return self.send_json(200, {"ok": True, "request": req_dict(row)}, cors)
+    def request_status(self, rid, qs):
+        # status only, fill-token or oz session: widget load
+        # check so server state (cancelled/filled) is
+        # authoritative even if widget state was lost.
+        cors = self.fill_cors()
+        if not auth_configured():
+            return self.send_json(503, {"ok": False, "error": "auth unconfigured"}, cors)
+        with db() as c:
+            row = c.execute("SELECT * FROM requests WHERE id=?", (rid,)).fetchone()
+            if not row: return self.send_json(404, {"ok": False, "error": "unknown request"}, cors)
+            row = expire_lazy(c, row)
+        tok = self.headers.get("x-fill-token") or qs.get("t", [""])[0]
+        tok_ok = bool(tok and row["fill_token_hash"] and
+                      hmac.compare_digest(token_hash(tok), row["fill_token_hash"]))
+        if self.who() != "oz" and not tok_ok:
+            return self.send_json(401, {"ok": False, "error": "auth required"}, cors)
+        return self.send_json(200, {"ok": True, "id": rid,
+            "status": row["status"]}, cors)
     def pull(self, rid):
         data = self.body_json()
         with db() as c:
@@ -481,6 +535,7 @@ class H(BaseHTTPRequestHandler):
                     "recipient_pubkey_spki_b64": row["recipient_pubkey_spki_b64"],
                     "suite": SUITE,
                     "fill_endpoint": f"/api/requests/{row['id']}/fill",
+                    "cancel_endpoint": f"/api/requests/{row['id']}/cancel",
                     "expires_at": row["expires_at"], "template_version": 1,
                     "sig_format": "ecdsa-der"}
         try: sig = sign_manifest(manifest)

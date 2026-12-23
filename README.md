@@ -54,6 +54,10 @@ agent bearer token unless noted:
   wrapped_key_b64, scope} — oz session or fill token
   (`x-fill-token` header or `fill_token` in body); scope must equal
   the declared scope; cors any origin, no credentials
+- `POST /api/requests/<id>/cancel` — oz session or fill token;
+  terminal `cancelled`, distinct from expired; waiter wakes
+- `GET /api/requests/<id>/status` — status only, fill token or
+  oz session; widget replay check, server authoritative
 - `POST /api/requests/<id>/pull` {scope} — presented scope must be
   contained by the declared scope (ops subset); mismatch is 403 and
   audited by name, never value
