@@ -141,6 +141,12 @@ class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, *a): pass
     def send_json(self, code, obj, extra=None):
+        # widget iframe (ios chat, Origin null): manifest/fill/
+        # identity carry CORS on every response incl errors, or
+        # fetch dies as opaque "Load failed" (oz 2026-12-23).
+        if re.match(r"^/api/(identity|requests/[^/]+/(manifest|fill))$",
+                    urllib.parse.urlparse(self.path).path.rstrip("/")):
+            extra = {**self.fill_cors(), **(extra or {})}
         body = json.dumps(obj).encode()
         self.send_response(code)
         self.send_header("content-type", "application/json")
@@ -162,7 +168,7 @@ class H(BaseHTTPRequestHandler):
         # widget iframe fetch: any origin, no credentials; the
         # one-time fill token is the auth, cors is never auth.
         return {"access-control-allow-origin": "*",
-                "access-control-allow-methods": "POST, OPTIONS",
+                "access-control-allow-methods": "GET, POST, OPTIONS",
                 "access-control-allow-headers": "content-type, x-fill-token",
                 "access-control-max-age": "86400"}
     def who(self):
@@ -186,7 +192,8 @@ class H(BaseHTTPRequestHandler):
         return json.loads(raw or b"{}")
     def do_OPTIONS(self):
         u = urllib.parse.urlparse(self.path)
-        if re.match(r"^/api/requests/[^/]+/fill$", u.path.rstrip("/")):
+        if re.match(r"^/api/(identity|requests/[^/]+/(manifest|fill))$",
+                    u.path.rstrip("/")):
             self.send_response(204)
             for k, v in self.fill_cors().items(): self.send_header(k, v)
             self.send_header("content-length", "0"); self.end_headers(); return

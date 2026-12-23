@@ -191,6 +191,38 @@ class T(unittest.TestCase):
         s, b, _ = req("GET", f"/api/requests/{rid}", headers=AGENT)
         self.assertEqual(b["request"]["status"], "pending")
 
+    def test_widget_cors_manifest_fill_identity_errors_preflight(self):
+        # ios chat widget iframe (Origin null) fetch died "Load
+        # failed": manifest/identity lacked CORS (oz 2026-12-23)
+        s, b, _ = create(name="test.cors"); rid = b["request"]["id"]
+        tok = urllib.parse.parse_qs(
+            urllib.parse.urlparse(b["request"]["fill_url"]).query)["t"][0]
+        for method, path, body, hdrs in [
+            ("GET", "/api/identity", None, {}),
+            ("GET", f"/api/requests/{rid}/manifest", None,
+             {"x-fill-token": tok}),
+            ("GET", f"/api/requests/{rid}/manifest", None, {}),  # 401
+            ("POST", f"/api/requests/{rid}/fill", {}, {}),        # 401
+            ("OPTIONS", f"/api/requests/{rid}/manifest", None, {}),
+            ("OPTIONS", f"/api/requests/{rid}/fill", None, {}),
+        ]:
+            if method == "OPTIONS":
+                r = urllib.request.Request(f"http://127.0.0.1:{PORT}" + path, method=method,
+                    headers={**hdrs, "origin": "null"})
+                with urllib.request.urlopen(r) as resp:
+                    s, h = resp.status, resp.headers
+            else:
+                s, b, h = req(method, path, body,
+                    {**hdrs, "origin": "null",
+                     "access-control-request-method": "GET",
+                     "access-control-request-headers":
+                         "x-fill-token, content-type"})
+            self.assertEqual(h.get("access-control-allow-origin"), "*",
+                             f"{method} {path} -> {s}")
+            self.assertIn("x-fill-token",
+                          h.get("access-control-allow-headers", ""))
+            self.assertNotIn("access-control-allow-credentials", h)
+
     def test_plaintext_absent_from_db(self):
         # even if a client mistakenly had plaintext, only what was sent
         # as ciphertext is stored; marker never sent -> absent from bytes.
