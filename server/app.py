@@ -30,7 +30,7 @@ def auth_configured():
     return bool(os.environ.get("CASU_UI_PASSCODE_HASH") and env("SECRET") and env("AGENT_TOKEN"))
 def public_base():
     return (env("PUBLIC_BASE") or CFG.get("public_base") or
-            "https://vault.dev.casuconsulto.click").rstrip("/")
+            "https://vault.casuconsulto.click").rstrip("/")
 def db():
     c = sqlite3.connect(CFG["db"], timeout=10); c.row_factory = sqlite3.Row
     c.execute("PRAGMA journal_mode=WAL"); c.execute("PRAGMA busy_timeout=5000")
