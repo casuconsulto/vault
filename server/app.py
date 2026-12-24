@@ -17,25 +17,34 @@ MAX_BODY = 512 * 1024
 CFG = {}
 RATE = {}
 
-def env(n): return os.environ.get("VAULT_" + n)
+def env(n):
+    """VAULT_<n> from the environment, or None."""
+    return os.environ.get("VAULT_" + n)
 def load_env(path):
+    """load KEY=VALUE lines from path into os.environ without overriding set vars."""
     if path and os.path.isfile(path):
         for line in open(path):
             line = line.strip()
             if line and not line.startswith("#") and "=" in line:
                 k, v = line.split("=", 1)
                 os.environ.setdefault(k.strip(), v.strip().strip('"'))
-def now(): return int(time.time())
+def now():
+    """current unix time in whole seconds."""
+    return int(time.time())
 def auth_configured():
+    """true when passcode hash, session secret, and agent token are all set."""
     return bool(os.environ.get("CASU_UI_PASSCODE_HASH") and env("SECRET") and env("AGENT_TOKEN"))
 def public_base():
+    """public base url for fill links: VAULT_PUBLIC_BASE, else config, else the canonical host."""
     return (env("PUBLIC_BASE") or CFG.get("public_base") or
             "https://vault.casuconsulto.click").rstrip("/")
 def db():
+    """open a sqlite connection to CFG['db']: row factory, WAL, busy timeout."""
     c = sqlite3.connect(CFG["db"], timeout=10); c.row_factory = sqlite3.Row
     c.execute("PRAGMA journal_mode=WAL"); c.execute("PRAGMA busy_timeout=5000")
     return c
 def init_db():
+    """create the requests/audit tables if absent. requests hold ciphertext only, never plaintext."""
     os.makedirs(os.path.dirname(os.path.abspath(CFG["db"])), exist_ok=True)
     with db() as c:
         c.executescript("""
@@ -52,10 +61,12 @@ def init_db():
           event TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
         """)
 def audit(c, rid, name, event, detail=""):
+    """append an audit row. detail carries scope/actor words only, never secret values; truncated to 500 chars."""
     # audit by name, never value: detail carries scope/actor words only.
     c.execute("INSERT INTO audit(request_id,name,event,detail,created_at) VALUES (?,?,?,?,?)",
               (rid, name, event, str(detail)[:500], now()))
 def canonical(obj):
+    """canonical json for signing/comparing: sorted keys, tight separators."""
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 def scope_contained(presented, declared):
     """presented scope contained by declared: every presented claim
@@ -85,6 +96,7 @@ def _openssl(args, inp=b""):
     if r.returncode != 0: raise RuntimeError("openssl failed")
     return r.stdout
 def init_identity():
+    """load or generate (openssl, ecdsa p-256, mode 600) the manifest-signing identity beside the db; publish its spki pubkey in CFG, empty on failure."""
     path = env("IDENTITY_KEY") or os.path.join(
         os.path.dirname(os.path.abspath(CFG["db"])), "identity.pem")
     CFG["identity_key"] = path
@@ -99,23 +111,29 @@ def init_identity():
     except Exception:
         CFG["identity_pubkey_spki_b64"] = ""
 def sign_manifest(manifest):
+    """ecdsa-sha256 signature over canonical(manifest), base64. raises if openssl fails."""
     sig = _openssl(["dgst", "-sha256", "-sign", CFG["identity_key"]],
                    canonical(manifest).encode())
     return base64.b64encode(sig).decode()
 def session_cookie():
+    """signed session cookie value: expiry unix time + hmac-sha256 of it, 30-day life."""
     exp = str(now() + 30 * 86400)
     sig = hmac.new(env("SECRET").encode(), exp.encode(), hashlib.sha256).hexdigest()
     return exp + "." + sig
 def cookie_ok(val):
+    """true when val is an unexpired session_cookie() value with a valid signature."""
     try:
         exp, sig = val.split(".", 1)
         want = hmac.new(env("SECRET").encode(), exp.encode(), hashlib.sha256).hexdigest()
         return int(exp) > now() and hmac.compare_digest(sig, want)
     except Exception: return False
 def cookie_header():
+    """Set-Cookie header value for a fresh session cookie (HttpOnly, SameSite=Lax)."""
     return (f"vault_session={session_cookie()}; Path=/; HttpOnly; "
             f"SameSite=Lax; Max-Age=2592000")
-def token_hash(tok): return hashlib.sha256(tok.encode()).hexdigest()
+def token_hash(tok):
+    """sha256 hex of a fill token; only the hash is stored."""
+    return hashlib.sha256(tok.encode()).hexdigest()
 def expire_lazy(c, row):
     """lazy expiry on read/fill/wait: pending past expires_at -> expired,
     visible, never deleted. returns fresh row."""
@@ -127,6 +145,7 @@ def expire_lazy(c, row):
         return c.execute("SELECT * FROM requests WHERE id=?", (row["id"],)).fetchone()
     return row
 def req_dict(r, fill_token=None):
+    """public request dict from a row: no ciphertext, no token hash. fill_token adds the fill_url."""
     d = {"id": r["id"], "name": r["name"], "purpose": r["purpose"],
          "fields": json.loads(r["fields"]), "scope": json.loads(r["scope"]),
          "recipient": r["recipient"], "status": r["status"],
@@ -138,6 +157,7 @@ def req_dict(r, fill_token=None):
     return d
 
 class H(BaseHTTPRequestHandler):
+    """http handler: login/fill pages plus the agent api (create/wait/fill/cancel/pull/manifest/status/doctor/audit). see module docstring."""
     protocol_version = "HTTP/1.1"
     def log_message(self, *a): pass
     def send_json(self, code, obj, extra=None):
@@ -597,6 +617,7 @@ class H(BaseHTTPRequestHandler):
         return self.send_html(200, fill_html(row, tok if tok_ok else ""))
 
 def page(title, inner):
+    """wrap inner html in the page shell (inline css, favicon)."""
     return f"""<!doctype html><html lang=en><head><meta charset=utf-8>
 <title>{html.escape(title)}</title>
 <meta name=viewport content="width=device-width,initial-scale=1">
@@ -610,6 +631,7 @@ font:inherit;cursor:pointer}}code,pre{{background:#161b22;border-radius:6px;
 padding:.1rem .35rem}}pre{{padding:.8rem;overflow-x:auto}}a{{color:#8cf}}
 label{{display:block}}</style></head><body>{inner}</body></html>"""
 def login_page(nxt, err=False):
+    """passcode login page; nxt must be a same-host absolute path or it falls back to '/'."""
     if not nxt.startswith("/") or nxt.startswith("//") or "\\" in nxt: nxt = "/"
     return page("vault", f"""<h1>vault</h1>{'<p>wrong passcode</p>' if err else ''}
 <form method=post action=/login>
@@ -617,6 +639,7 @@ def login_page(nxt, err=False):
 <label>passcode <input type=password name=passcode autocomplete=current-password></label>
 <button>log in</button></form>""")
 def index_page():
+    """public landing page with og/twitter metadata."""
     base = public_base()
     inner = """<h1>vault</h1>
 <p>sealed secret requests. an agent declares what it needs, oz fills it
@@ -634,6 +657,7 @@ in the browser, the store holds ciphertext only.</p>
 """
     return page("vault", inner).replace("<link rel=icon", head + "<link rel=icon")
 def fill_html(row, tok):
+    """fill page: verifies the signed manifest against the pinned identity pubkey in-page, then encrypts client-side (suite in SUITE) before posting ciphertext."""
     # fill page uses the same signed-manifest flow as the widget: fetch
     # manifest, verify ecdsa signature against the identity pubkey
     # pinned here at render (page is served by vault itself), refuse
@@ -728,6 +752,7 @@ document.getElementById('fill').onsubmit=async e=>{{
     return page("vault — " + row["name"], inner)
 
 def main():
+    """parse args, load env file, init db + identity, serve on 127.0.0.1:--port forever."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8142)
     ap.add_argument("--db", default="vault.db")
