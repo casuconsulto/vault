@@ -9,9 +9,8 @@ the declared scope and decrypts at the point of use.
 no escrow: there is no master key. recipient key loss = secret loss;
 re-fill from source is the only recovery path.
 
-live: https://vault.casuconsulto.click/ (canonical; dev instance
-retired 2026-12-23, db+identity seeded from dev at the flip).
-spec: `specs/vault-secret-store.md` (ratified 2026-12-23).
+live: https://vault.casuconsulto.click/. spec:
+`vault-secret-store.md` in the specs repo.
 
 ## how a secret moves
 
