@@ -88,3 +88,11 @@ deploy through the driver, dev first; see registry entry `vault` in
 deploy-budget. env: `CASU_UI_PASSCODE_HASH`, `VAULT_SECRET`,
 `VAULT_AGENT_TOKEN`, `VAULT_PUBLIC_BASE`, `VAULT_CHANNEL`,
 `VAULT_IDENTITY_KEY` (optional; default `identity.pem` beside the db).
+
+## glossary
+
+| term | meaning |
+|---|---|
+| canonical | the public production hostname/address |
+| deploy-budget | the deployment registry/driver that ships projects to servers |
+| oz | the maintainer |
