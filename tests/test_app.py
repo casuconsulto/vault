@@ -36,8 +36,8 @@ class T(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp()
         cls.db = cls.tmp + "/vault.db"
-        env = {**os.environ, "CASU_UI_PASSCODE_HASH": hashlib.sha256(b"pw").hexdigest(),
-               "VAULT_SECRET": "s", "VAULT_AGENT_TOKEN": "tok",
+        env = {**os.environ, "AUTH_CLIENT_VAULT_SECRET": "test-client-secret",
+               "VAULT_AGENT_TOKEN": "tok",
                "VAULT_CHANNEL": "dev",
                "VAULT_PUBLIC_BASE": "https://vault.dev.casuconsulto.click"}
         cls.p = subprocess.Popen([sys.executable, ROOT + "/server/app.py",

@@ -8,10 +8,18 @@ scope contained by the declared scope, decrypts at point of use.
 no escrow: recipient key loss = secret loss.
 spec: specs/vault-secret-store.md (ratified 2026-12-23)
 stdlib + sqlite (wal).
+
+human login is unified auth (spec unified-auth slice 2): oidc-lite
+code+PKCE against auth.casuconsulto.click, client `vault`, scopes
+vault:requests:read / vault:requests:accept / vault:audit:read.
+no passcode form, no per-host passkey. agent bearer + one-time
+fill-token flows are separate and unchanged.
 """
-import argparse, base64, hashlib, hmac, html, json, os, re, secrets, sqlite3, subprocess, time
+import argparse, base64, hashlib, hmac, html, json, os, re, secrets, sqlite3, subprocess, sys, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import urllib.parse
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import oidc_auth
 
 MAX_BODY = 512 * 1024
 CFG = {}
@@ -31,9 +39,23 @@ def load_env(path):
 def now():
     """current unix time in whole seconds."""
     return int(time.time())
+def oidc():
+    """unified-auth client for this surface (registry: client vault)."""
+    db_dir = os.path.dirname(os.path.abspath(CFG.get("db") or "vault.db"))
+    return oidc_auth.OIDCClient(
+        client_id=env("OIDC_CLIENT_ID") or "vault",
+        secret_var=env("OIDC_SECRET_VAR") or "AUTH_CLIENT_VAULT_SECRET",
+        redirect_uri=env("OIDC_REDIRECT_URI")
+        or "https://vault.casuconsulto.click/auth/callback",
+        scopes=["vault:requests:read", "vault:requests:accept",
+                "vault:audit:read"],
+        cookie="__Host-vault_session",
+        session_file=os.path.join(db_dir, "oidc-sessions.json"),
+        session_file_var="VAULT_OIDC_SESSION_FILE",
+        old_cookies=("vault_session",))
 def auth_configured():
-    """true when passcode hash, session secret, and agent token are all set."""
-    return bool(os.environ.get("CASU_UI_PASSCODE_HASH") and env("SECRET") and env("AGENT_TOKEN"))
+    """true when agent token and the oidc client secret are both set."""
+    return bool(env("AGENT_TOKEN") and oidc().configured)
 def public_base():
     """public base url for fill links: VAULT_PUBLIC_BASE, else config, else the canonical host."""
     return (env("PUBLIC_BASE") or CFG.get("public_base") or
@@ -115,22 +137,6 @@ def sign_manifest(manifest):
     sig = _openssl(["dgst", "-sha256", "-sign", CFG["identity_key"]],
                    canonical(manifest).encode())
     return base64.b64encode(sig).decode()
-def session_cookie():
-    """signed session cookie value: expiry unix time + hmac-sha256 of it, 30-day life."""
-    exp = str(now() + 30 * 86400)
-    sig = hmac.new(env("SECRET").encode(), exp.encode(), hashlib.sha256).hexdigest()
-    return exp + "." + sig
-def cookie_ok(val):
-    """true when val is an unexpired session_cookie() value with a valid signature."""
-    try:
-        exp, sig = val.split(".", 1)
-        want = hmac.new(env("SECRET").encode(), exp.encode(), hashlib.sha256).hexdigest()
-        return int(exp) > now() and hmac.compare_digest(sig, want)
-    except Exception: return False
-def cookie_header():
-    """Set-Cookie header value for a fresh session cookie (HttpOnly, SameSite=Lax)."""
-    return (f"vault_session={session_cookie()}; Path=/; HttpOnly; "
-            f"SameSite=Lax; Max-Age=2592000")
 def token_hash(tok):
     """sha256 hex of a fill token; only the hash is stored."""
     return hashlib.sha256(tok.encode()).hexdigest()
@@ -191,16 +197,30 @@ class H(BaseHTTPRequestHandler):
                 "access-control-allow-methods": "GET, POST, OPTIONS",
                 "access-control-allow-headers": "content-type, x-fill-token",
                 "access-control-max-age": "86400"}
+    def session(self):
+        """live unified-auth property session dict, or None."""
+        if not hasattr(self, "_session"):
+            self._session = oidc().live_session(
+                self.headers.get("cookie", ""))
+        return self._session
     def who(self):
-        """'oz' session | 'agent' bearer | None"""
-        if not auth_configured(): return None
+        """'oz' oidc session | 'agent' bearer | None"""
         auth = self.headers.get("authorization", "")
-        if auth.startswith("Bearer ") and hmac.compare_digest(auth[7:], env("AGENT_TOKEN") or "\0"):
+        if auth.startswith("Bearer ") and env("AGENT_TOKEN") and hmac.compare_digest(auth[7:], env("AGENT_TOKEN")):
             return "agent"
-        for part in self.headers.get("cookie", "").split(";"):
-            k, _, v = part.strip().partition("=")
-            if k == "vault_session" and cookie_ok(v): return "oz"
-        return None
+        return "oz" if self.session() else None
+    def scope_ok(self, scope):
+        return oidc_auth.OIDCClient.require_scope(self.session(), scope)
+    def csrf_ok(self, data=None):
+        given = self.headers.get("x-csrf-token") or \
+            (data or {}).get("csrf") or ""
+        return oidc_auth.OIDCClient.csrf_ok(self.session(), given)
+    def send_headers(self, status, headers, body=b""):
+        self.send_response(status)
+        for k, v in headers: self.send_header(k, v)
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        if body and self.command != "HEAD": self.wfile.write(body)
     def rate_ok(self, key, limit=120):
         t = now(); hits = [x for x in RATE.get(key, []) if t - x < 60]
         if len(hits) >= limit: RATE[key] = hits; return False
@@ -239,7 +259,7 @@ class H(BaseHTTPRequestHandler):
         except Exception as e: self.send_json(500, {"ok": False, "error": str(e)})
     def agent_gate(self):
         """None if agent ok, else (code, obj) to send. fails closed."""
-        if not auth_configured():
+        if not env("AGENT_TOKEN"):
             return 503, {"ok": False, "error": "auth unconfigured"}
         if self.who() != "agent":
             return 401, {"ok": False, "error": "auth required"}
@@ -251,7 +271,8 @@ class H(BaseHTTPRequestHandler):
         if path == "/healthz":
             return self.send_json(200, {"ok": True, "service": "vault",
                 "channel": env("CHANNEL") or CFG.get("channel", "dev"),
-                "auth_configured": auth_configured()})
+                "auth_configured": auth_configured(),
+                "oidc_configured": oidc().configured})
         if path == "/.deploy-token" or path.startswith("/assets/"):
             fp = os.path.join(CFG.get("root", ""), path.lstrip("/"))
             if CFG.get("root") and os.path.isfile(fp) and os.path.abspath(fp).startswith(os.path.abspath(CFG["root"])):
@@ -264,25 +285,39 @@ class H(BaseHTTPRequestHandler):
                 if method != "HEAD": self.wfile.write(body)
                 return
             return self.send_json(404, {"ok": False, "error": "not found"})
-        if path == "/login" and method == "GET":
-            nxt = qs.get("next", ["/"])[0]
-            return self.send_html(200, login_page(nxt))
-        if path == "/login" and method == "POST":
-            if not auth_configured(): return self.send_json(503, {"ok": False, "error": "auth unconfigured"})
-            n = int(self.headers.get("content-length") or 0)
-            form = urllib.parse.parse_qs((self._raw_body or b"").decode())
-            given = hashlib.sha256((form.get("passcode", [""])[0]).encode()).hexdigest()
-            if hmac.compare_digest(given, os.environ["CASU_UI_PASSCODE_HASH"]):
-                nxt = form.get("next", ["/"])[0]
-                # open-redirect refused: same-host absolute path only.
+        if path == "/login" and method in ("GET", "HEAD"):
+            if self.session():
+                nxt = qs.get("next", ["/"])[0]
                 if not nxt.startswith("/") or nxt.startswith("//") or "\\" in nxt:
                     nxt = "/"
                 self.send_response(303); self.send_header("location", nxt)
-                self.send_header("set-cookie", cookie_header())
                 self.send_header("content-length", "0"); self.end_headers(); return
-            return self.send_html(401, login_page(form.get("next", ["/"])[0], err=True))
+            status, headers, body = oidc().begin_login(qs.get("next", ["/"])[0])
+            return self.send_headers(status, headers, body.encode())
+        if path == "/auth/callback" and method == "GET":
+            status, headers, body, sess = oidc().handle_callback(
+                qs, self.headers.get("cookie", ""))
+            if sess:
+                with db() as c:
+                    audit(c, None, "", "oidc-login",
+                          "principal=" + str(sess["principal_id"]))
+                    c.commit()
+            return self.send_headers(status, headers, body.encode())
+        if path == "/logout" and method in ("GET", "POST"):
+            if method == "POST" and self.session() and not self.csrf_ok():
+                return self.send_json(403, {"ok": False, "error": "csrf required"})
+            status, headers, body = oidc().end_session(
+                self.headers.get("cookie", ""), "/")
+            return self.send_headers(status, headers, body.encode())
+        if path == "/api/session" and method == "GET":
+            sess = self.session()
+            return self.send_json(200, {"ok": True, "who": self.who(),
+                "principal_id": sess["principal_id"] if sess else None,
+                "username": sess.get("username") if sess else None,
+                "scopes": sess.get("scopes") if sess else [],
+                "csrf": sess.get("csrf") if sess else None})
         if path == "/" and method in ("GET", "HEAD"):
-            return self.send_html(200, index_page())
+            return self.send_html(200, index_page(self.session()))
         m = re.match(r"^/fill/([A-Za-z0-9_-]+)$", path)
         if m and method == "GET":
             return self.fill_page(m.group(1), qs.get("t", [""])[0])
@@ -298,8 +333,11 @@ class H(BaseHTTPRequestHandler):
             if g: return self.send_json(*g)
             return self.doctor()
         if path == "/api/audit" and method == "GET":
-            g = self.agent_gate()
-            if g: return self.send_json(*g)
+            if self.who() != "agent" and not self.scope_ok("vault:audit:read"):
+                if not env("AGENT_TOKEN") and not oidc().configured:
+                    return self.send_json(503, {"ok": False, "error": "auth unconfigured"})
+                return self.send_json(401 if not self.session() else 403,
+                    {"ok": False, "error": "vault:audit:read required"})
             with db() as c:
                 rows = c.execute("SELECT * FROM audit ORDER BY id DESC LIMIT 100").fetchall()
             return self.send_json(200, {"ok": True, "audit": [
@@ -311,8 +349,9 @@ class H(BaseHTTPRequestHandler):
             if g: return self.send_json(*g)
             return self.create_request()
         if path == "/api/requests" and method == "GET":
-            g = self.agent_gate()
-            if g: return self.send_json(*g)
+            if self.who() != "agent" and not self.scope_ok("vault:requests:read"):
+                return self.send_json(401 if not self.session() else 403,
+                    {"ok": False, "error": "vault:requests:read required"})
             with db() as c:
                 rows = c.execute("SELECT * FROM requests ORDER BY created_at DESC").fetchall()
                 out = [req_dict(expire_lazy(c, r)) for r in rows]
@@ -328,7 +367,12 @@ class H(BaseHTTPRequestHandler):
                 return self.request_status(rid, qs)
             if action == "manifest" and method == "GET":
                 return self.manifest(rid, qs)
-            g = self.agent_gate()
+            if action is None and method == "GET" and \
+                    self.who() != "agent" and \
+                    not self.scope_ok("vault:requests:read"):
+                return self.send_json(401 if not self.session() else 403,
+                    {"ok": False, "error": "vault:requests:read required"})
+            g = self.agent_gate() if not (action is None and method == "GET") else None
             if g: return self.send_json(*g)
             if action is None and method == "GET":
                 with db() as c:
@@ -413,8 +457,6 @@ class H(BaseHTTPRequestHandler):
             time.sleep(0.25)
     def fill(self, rid):
         cors = self.fill_cors()
-        if not auth_configured():
-            return self.send_json(503, {"ok": False, "error": "auth unconfigured"}, cors)
         if not self.rate_ok("fill:" + self.client_address[0]):
             return self.send_json(429, {"ok": False, "error": "rate limit"}, cors)
         try: data = self.body_json()
@@ -428,8 +470,12 @@ class H(BaseHTTPRequestHandler):
             tok = self.headers.get("x-fill-token") or str(data.get("fill_token") or "")
             tok_ok = bool(tok and row["fill_token_hash"] and
                           hmac.compare_digest(token_hash(tok), row["fill_token_hash"]))
-            if self.who() != "oz" and not tok_ok:
-                return self.send_json(401, {"ok": False, "error": "auth required"}, cors)
+            if not tok_ok:
+                if not self.scope_ok("vault:requests:accept"):
+                    return self.send_json(401 if not self.session() else 403,
+                        {"ok": False, "error": "vault:requests:accept required"}, cors)
+                if not self.csrf_ok(data):
+                    return self.send_json(403, {"ok": False, "error": "csrf required"}, cors)
             if row["status"] == "expired":
                 return self.send_json(410, {"ok": False, "error": "request expired"}, cors)
             if row["status"] != "pending":
@@ -451,7 +497,8 @@ class H(BaseHTTPRequestHandler):
                       "wrapped_key_b64=?, filled_at=?, fill_token_hash=NULL WHERE id=?",
                       (ct, iv, wk, now(), rid))
             audit(c, rid, row["name"], "filled",
-                  "via=" + ("session" if self.who() == "oz" else "fill-token"))
+                  "via=" + ("session principal=" + str(self.session()["principal_id"])
+                            if self.session() and not tok_ok else "fill-token"))
             c.commit()
             row = c.execute("SELECT * FROM requests WHERE id=?", (rid,)).fetchone()
         return self.send_json(200, {"ok": True, "request": req_dict(row)}, cors)
@@ -463,8 +510,6 @@ class H(BaseHTTPRequestHandler):
         # authority than create/fill-token-mint/pull, and doctor
         # should not nag until expiry for known dummies).
         cors = self.fill_cors()
-        if not auth_configured():
-            return self.send_json(503, {"ok": False, "error": "auth unconfigured"}, cors)
         if not self.rate_ok("cancel:" + self.client_address[0]):
             return self.send_json(429, {"ok": False, "error": "rate limit"}, cors)
         try: data = self.body_json()
@@ -477,8 +522,12 @@ class H(BaseHTTPRequestHandler):
             tok_ok = bool(tok and row["fill_token_hash"] and
                           hmac.compare_digest(token_hash(tok), row["fill_token_hash"]))
             who = self.who()
-            if who not in ("oz", "agent") and not tok_ok:
-                return self.send_json(401, {"ok": False, "error": "auth required"}, cors)
+            if who != "agent" and not tok_ok:
+                if not self.scope_ok("vault:requests:accept"):
+                    return self.send_json(401 if not self.session() else 403,
+                        {"ok": False, "error": "vault:requests:accept required"}, cors)
+                if not self.csrf_ok(data):
+                    return self.send_json(403, {"ok": False, "error": "csrf required"}, cors)
             if row["status"] == "cancelled":
                 return self.send_json(200, {"ok": True, "request": req_dict(row)}, cors)
             if row["status"] == "expired":
@@ -488,7 +537,8 @@ class H(BaseHTTPRequestHandler):
             c.execute("UPDATE requests SET status='cancelled' WHERE id=?",
                       (rid,))
             audit(c, rid, row["name"], "cancelled",
-                  "via=" + ("session" if who == "oz" else
+                  "via=" + ("session principal=" + str(self.session()["principal_id"])
+                            if who == "oz" and not tok_ok else
                             "agent" if who == "agent" else "fill-token"))
             c.commit()
             row = c.execute("SELECT * FROM requests WHERE id=?", (rid,)).fetchone()
@@ -498,8 +548,6 @@ class H(BaseHTTPRequestHandler):
         # check so server state (cancelled/filled) is
         # authoritative even if widget state was lost.
         cors = self.fill_cors()
-        if not auth_configured():
-            return self.send_json(503, {"ok": False, "error": "auth unconfigured"}, cors)
         with db() as c:
             row = c.execute("SELECT * FROM requests WHERE id=?", (rid,)).fetchone()
             if not row: return self.send_json(404, {"ok": False, "error": "unknown request"}, cors)
@@ -507,8 +555,10 @@ class H(BaseHTTPRequestHandler):
         tok = self.headers.get("x-fill-token") or qs.get("t", [""])[0]
         tok_ok = bool(tok and row["fill_token_hash"] and
                       hmac.compare_digest(token_hash(tok), row["fill_token_hash"]))
-        if self.who() != "oz" and not tok_ok:
-            return self.send_json(401, {"ok": False, "error": "auth required"}, cors)
+        if not tok_ok and not (self.scope_ok("vault:requests:read")
+                               or self.scope_ok("vault:requests:accept")):
+            return self.send_json(401 if not self.session() else 403,
+                {"ok": False, "error": "vault:requests:read required"}, cors)
         return self.send_json(200, {"ok": True, "id": rid,
             "status": row["status"]}, cors)
     def pull(self, rid):
@@ -538,8 +588,6 @@ class H(BaseHTTPRequestHandler):
                 "wrapped_key_b64": row["wrapped_key_b64"],
                 "filled_at": row["filled_at"]})
     def manifest(self, rid, qs):
-        if not auth_configured():
-            return self.send_json(503, {"ok": False, "error": "auth unconfigured"})
         if not CFG.get("identity_pubkey_spki_b64"):
             return self.send_json(501, {"ok": False, "error": "identity unavailable"})
         with db() as c:
@@ -549,8 +597,10 @@ class H(BaseHTTPRequestHandler):
         tok = self.headers.get("x-fill-token") or qs.get("t", [""])[0]
         tok_ok = bool(tok and row["fill_token_hash"] and
                       hmac.compare_digest(token_hash(tok), row["fill_token_hash"]))
-        if self.who() != "oz" and not tok_ok:
-            return self.send_json(401, {"ok": False, "error": "auth required"})
+        if not tok_ok and not (self.scope_ok("vault:requests:read")
+                               or self.scope_ok("vault:requests:accept")):
+            return self.send_json(401 if not self.session() else 403,
+                {"ok": False, "error": "vault:requests:read required"})
         if row["status"] == "expired":
             return self.send_json(410, {"ok": False, "error": "request expired"})
         if row["status"] != "pending":
@@ -598,23 +648,25 @@ class H(BaseHTTPRequestHandler):
              "detail": r["detail"], "created_at": r["created_at"]} for r in refused]
         return self.send_json(200, {"ok": True, "flags": flags})
     def fill_page(self, rid, tok):
-        if not auth_configured():
-            return self.send_json(503, {"ok": False, "error": "auth unconfigured"})
         with db() as c:
             row = c.execute("SELECT * FROM requests WHERE id=?", (rid,)).fetchone()
             if not row: return self.send_html(404, page("vault", "<p>unknown request</p>"))
             row = expire_lazy(c, row)
         tok_ok = bool(tok and row["fill_token_hash"] and
                       hmac.compare_digest(token_hash(tok), row["fill_token_hash"]))
-        if self.who() != "oz" and not tok_ok:
-            nxt = urllib.parse.quote(f"/fill/{rid}" + (f"?t={tok}" if tok else ""), safe="")
-            self.send_response(303)
-            self.send_header("location", "/login?next=" + nxt)
-            self.send_header("content-length", "0"); self.end_headers(); return
+        if not tok_ok and not (self.scope_ok("vault:requests:read")
+                               or self.scope_ok("vault:requests:accept")):
+            if self.session():
+                return self.send_html(403, page("vault",
+                    "<p>vault:requests:read scope required</p>"))
+            status, headers, body = oidc().begin_login(
+                f"/fill/{rid}" + (f"?t={tok}" if tok else ""))
+            return self.send_headers(status, headers, body.encode())
         if row["status"] != "pending":
             return self.send_html(200, page("vault",
                 f"<h1>{html.escape(row['name'])}</h1><p>{html.escape(row['status'])}</p>"))
-        return self.send_html(200, fill_html(row, tok if tok_ok else ""))
+        csrf = self.session()["csrf"] if self.session() and not tok_ok else ""
+        return self.send_html(200, fill_html(row, tok if tok_ok else "", csrf))
 
 def page(title, inner):
     """wrap inner html in the page shell (inline css, favicon)."""
@@ -630,21 +682,19 @@ button{{background:#1db954;border:0;border-radius:6px;padding:.7rem 1.4rem;
 font:inherit;cursor:pointer}}code,pre{{background:#161b22;border-radius:6px;
 padding:.1rem .35rem}}pre{{padding:.8rem;overflow-x:auto}}a{{color:#8cf}}
 label{{display:block}}</style></head><body>{inner}</body></html>"""
-def login_page(nxt, err=False):
-    """passcode login page; nxt must be a same-host absolute path or it falls back to '/'."""
-    if not nxt.startswith("/") or nxt.startswith("//") or "\\" in nxt: nxt = "/"
-    return page("vault", f"""<h1>vault</h1>{'<p>wrong passcode</p>' if err else ''}
-<form method=post action=/login>
-<input type=hidden name=next value="{html.escape(nxt, quote=True)}">
-<label>passcode <input type=password name=passcode autocomplete=current-password></label>
-<button>log in</button></form>""")
-def index_page():
+def index_page(sess=None):
     """public landing page with og/twitter metadata."""
     base = public_base()
-    inner = """<h1>vault</h1>
+    who = (f"<p>logged in as {html.escape(str(sess.get('username') or sess['principal_id']))}</p>"
+           f'<form method=post action=/logout><input type=hidden name=csrf '
+           f'value="{html.escape(sess["csrf"], quote=True)}">'
+           "<button>log out</button></form>") if sess else \
+        '<p><a href=/login>log in</a></p>'
+    inner = f"""<h1>vault</h1>
 <p>sealed secret requests. an agent declares what it needs, oz fills it
 in the browser, the store holds ciphertext only.</p>
-<p><a href=/login>log in</a> · <a href=/healthz>healthz</a></p>"""
+{who}
+<p><a href=/healthz>healthz</a></p>"""
     head = f"""<meta name=description content="sealed secret requests: fill in the browser, ciphertext only at rest.">
 <meta property="og:title" content="vault">
 <meta property="og:description" content="sealed secret requests: fill in the browser, ciphertext only at rest.">
@@ -656,7 +706,7 @@ in the browser, the store holds ciphertext only.</p>
 <meta name="theme-color" content="#0d1014">
 """
     return page("vault", inner).replace("<link rel=icon", head + "<link rel=icon")
-def fill_html(row, tok):
+def fill_html(row, tok, csrf=""):
     """fill page: verifies the signed manifest against the pinned identity pubkey in-page, then encrypts client-side (suite in SUITE) before posting ciphertext."""
     # fill page uses the same signed-manifest flow as the widget: fetch
     # manifest, verify ecdsa signature against the identity pubkey
@@ -671,7 +721,7 @@ def fill_html(row, tok):
 <button id=go disabled>seal + send</button></form>
 <p id=status>checking request…</p>
 <script>
-const RID={json.dumps(row['id'])}, TOK={json.dumps(tok)},
+const RID={json.dumps(row['id'])}, TOK={json.dumps(tok)}, CSRF={json.dumps(csrf)},
 PIN={json.dumps(CFG.get("identity_pubkey_spki_b64", ""))},
 SUITE={json.dumps(SUITE)};
 const b64d=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
@@ -739,6 +789,7 @@ document.getElementById('fill').onsubmit=async e=>{{
   const raw=await crypto.subtle.exportKey('raw',aes);
   const wrapped=await crypto.subtle.encrypt({{name:'RSA-OAEP'}},pub,raw);
   const headers={{'content-type':'application/json'}};
+  if(CSRF)headers['x-csrf-token']=CSRF;
   if(TOK)headers['x-fill-token']=TOK;
   const r=await fetch(M.fill_endpoint,{{method:'POST',headers,
    body:JSON.stringify({{ciphertext_b64:b64e(ct),iv_b64:b64e(iv),
