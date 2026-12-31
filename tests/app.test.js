@@ -46,8 +46,13 @@ const fillTok = r =>
 beforeAll(async () => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vault-test-"));
   dbPath = path.join(tmp, "vault.db");
+  fs.mkdirSync(path.join(tmp, "dist", "assets"), { recursive: true });
+  fs.writeFileSync(path.join(tmp, "dist", ".deploy-token"), "tok-file");
+  fs.copyFileSync(path.join(ROOT, "assets/og.png"),
+    path.join(tmp, "dist", "assets", "og.png"));
   proc = Bun.spawn(["bun", path.join(ROOT, "server/app.js"),
-    "--port", String(PORT), "--db", dbPath], {
+    "--port", String(PORT), "--db", dbPath,
+    "--root", path.join(tmp, "dist")], {
     env: { ...process.env, AUTH_CLIENT_VAULT_SECRET: "test-client-secret",
       VAULT_AGENT_TOKEN: "tok", VAULT_CHANNEL: "dev",
       VAULT_PUBLIC_BASE: "https://vault.dev.casuconsulto.click" },
@@ -337,4 +342,20 @@ test("crypto round-trip: browser seal, pull, recipient decrypt", async () => {
   if (fs.existsSync(dbPath + "-wal"))
     rawDb = Buffer.concat([rawDb, fs.readFileSync(dbPath + "-wal")]);
   expect(rawDb.includes(synthetic)).toBe(false);
+});
+
+test("assets and deploy-token served from root", async () => {
+  const og = await fetch(`http://127.0.0.1:${PORT}/assets/og.png`);
+  expect(og.status).toBe(200);
+  expect(og.headers.get("content-type")).toBe("image/png");
+  expect(og.headers.get("cache-control")).toBe("public, max-age=3600");
+  const tok = await fetch(`http://127.0.0.1:${PORT}/.deploy-token`);
+  expect(tok.status).toBe(200);
+  expect(await tok.text()).toBe("tok-file");
+  expect(tok.headers.get("cache-control")).toBe("no-store");
+  const trav = await fetch(
+    `http://127.0.0.1:${PORT}/assets/../vault.db`);
+  expect([404, 200]).toContain(trav.status);
+  if (trav.status === 200)
+    expect(trav.headers.get("content-type")).not.toBe("image/png");
 });

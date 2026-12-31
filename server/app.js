@@ -384,17 +384,17 @@ class Ctx {
   }
 
   async _route() {
-    const path = this.path.replace(/\/+$/, "") || "/";
+    const pathname = this.path.replace(/\/+$/, "") || "/";
     const method = this.method;
     const qs = this.qs;
-    if (path === "/healthz") {
+    if (pathname === "/healthz") {
       return this.sendJson(200, { ok: true, service: "vault",
         channel: env("CHANNEL") || CFG.channel || "dev",
         auth_configured: authConfigured(),
         oidc_configured: oidc().configured });
     }
-    if (path === "/.deploy-token" || path.startsWith("/assets/")) {
-      const fp = path.join(CFG.root || "", path.replace(/^\//, ""));
+    if (pathname === "/.deploy-token" || pathname.startsWith("/assets/")) {
+      const fp = path.join(CFG.root || "", pathname.replace(/^\//, ""));
       if (CFG.root && fs.existsSync(fp) && fs.statSync(fp).isFile() &&
           path.resolve(fp).startsWith(path.resolve(CFG.root))) {
         const ctype = { png: "image/png", svg: "image/svg+xml" }
@@ -404,12 +404,12 @@ class Ctx {
           status: 200,
           headers: { "content-type": ctype,
             "content-length": String(body.length),
-            "cache-control": path === "/.deploy-token"
+            "cache-control": pathname === "/.deploy-token"
               ? "no-store" : "public, max-age=3600" } });
       }
       return this.sendJson(404, { ok: false, error: "not found" });
     }
-    if (path === "/login" && (method === "GET" || method === "HEAD")) {
+    if (pathname === "/login" && (method === "GET" || method === "HEAD")) {
       if (await this.session()) {
         let nxt = qs.next ?? "/";
         if (!nxt.startsWith("/") || nxt.startsWith("//") ||
@@ -419,14 +419,14 @@ class Ctx {
       const [status, headers, body] = oidc().beginLogin(qs.next ?? "/");
       return this.sendHeaders(status, headers, body);
     }
-    if (path === "/auth/callback" && method === "GET") {
+    if (pathname === "/auth/callback" && method === "GET") {
       const [status, headers, body, sess] = await oidc()
         .handleCallback(qs, this.header("cookie"));
       if (sess) audit(null, "", "oidc-login",
         "principal=" + String(sess.principal_id));
       return this.sendHeaders(status, headers, body);
     }
-    if (path === "/logout" && (method === "GET" || method === "POST")) {
+    if (pathname === "/logout" && (method === "GET" || method === "POST")) {
       if (method === "POST" && (await this.session()) &&
           !(await this.csrfOk()))
         return this.sendJson(403, { ok: false, error: "csrf required" });
@@ -434,7 +434,7 @@ class Ctx {
         .endSession(this.header("cookie"), "/");
       return this.sendHeaders(status, headers, body);
     }
-    if (path === "/api/session" && method === "GET") {
+    if (pathname === "/api/session" && method === "GET") {
       const sess = await this.session();
       return this.sendJson(200, { ok: true, who: await this.who(),
         principal_id: sess ? sess.principal_id : null,
@@ -442,25 +442,25 @@ class Ctx {
         scopes: sess ? (sess.scopes ?? null) : [],
         csrf: sess ? (sess.csrf ?? null) : null });
     }
-    if (path === "/" && (method === "GET" || method === "HEAD")) {
+    if (pathname === "/" && (method === "GET" || method === "HEAD")) {
       return this.sendHtml(200, indexPage(await this.session()));
     }
-    let m = path.match(/^\/fill\/([A-Za-z0-9_-]+)$/);
+    let m = pathname.match(/^\/fill\/([A-Za-z0-9_-]+)$/);
     if (m && method === "GET") return this.fillPage(m[1], qs.t ?? "");
     // ---- api ----
-    if (path === "/api/identity" && method === "GET") {
+    if (pathname === "/api/identity" && method === "GET") {
       if (!CFG.identity_pubkey_spki_b64)
         return this.sendJson(501, { ok: false, error: "identity unavailable" });
       return this.sendJson(200, { ok: true,
         identity_pubkey_spki_b64: CFG.identity_pubkey_spki_b64,
         alg: "ECDSA-P256-SHA256" });
     }
-    if (path === "/api/doctor" && method === "GET") {
+    if (pathname === "/api/doctor" && method === "GET") {
       const g = await this.agentGate();
       if (g) return this.sendJson(g[0], g[1]);
       return this.doctor();
     }
-    if (path === "/api/audit" && method === "GET") {
+    if (pathname === "/api/audit" && method === "GET") {
       if ((await this.who()) !== "agent" &&
           !(await this.scopeOk("vault:audit:read"))) {
         if (!env("AGENT_TOKEN") && !oidc().configured)
@@ -474,12 +474,12 @@ class Ctx {
         id: r.id, request_id: r.request_id, name: r.name,
         event: r.event, detail: r.detail, created_at: r.created_at })) });
     }
-    if (path === "/api/requests" && method === "POST") {
+    if (pathname === "/api/requests" && method === "POST") {
       const g = await this.agentGate();
       if (g) return this.sendJson(g[0], g[1]);
       return this.createRequest();
     }
-    if (path === "/api/requests" && method === "GET") {
+    if (pathname === "/api/requests" && method === "GET") {
       if ((await this.who()) !== "agent" &&
           !(await this.scopeOk("vault:requests:read")))
         return this.sendJson((await this.session()) ? 403 : 401,
@@ -489,7 +489,7 @@ class Ctx {
       return this.sendJson(200, { ok: true,
         requests: rows.map(r => reqDict(expireLazy(r))) });
     }
-    m = path.match(/^\/api\/requests\/([A-Za-z0-9_-]+)(?:\/(wait|fill-token|fill|cancel|pull|manifest|status))?$/);
+    m = pathname.match(/^\/api\/requests\/([A-Za-z0-9_-]+)(?:\/(wait|fill-token|fill|cancel|pull|manifest|status))?$/);
     if (m) {
       const rid = m[1], action = m[2];
       if (action === "fill" && method === "POST") return this.fill(rid);
