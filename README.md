@@ -77,11 +77,16 @@ calls are 401.
 
 ## run / deploy
 
-stdlib python3, sqlite (wal) beside the service, outside deploy dist.
+javascript (bun), sqlite (wal) beside the service, outside deploy
+dist. ported from the python component 2026-12-31 with route/auth/
+cookie/status/sqlite/env parity; the db, `identity.pem`, and oidc
+session file carry over untouched, and manifest signatures stay
+ecdsa p-256 der over canonical json, so existing ciphertext and
+pinned identity pubkeys keep working.
 
 ```sh
-python3 server/app.py --port 8142 --db vault.db --env .env
-python3 -m unittest discover tests
+bun server/app.js --port 8142 --db vault.db --env .env
+bun test tests/
 ```
 
 deploy through the driver, dev first; see registry entry `vault` in

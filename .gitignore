@@ -3,3 +3,5 @@ __pycache__/
 *.db-wal
 *.db-shm
 .env
+identity.pem
+oidc-sessions.json
